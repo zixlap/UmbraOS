@@ -1,0 +1,10 @@
+name: Sugerir una idea
+description: Algo que te gustaría ver en UMBRA
+title: "[Idea] "
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: Cuéntame tu idea
+    validations:
+      required: true
