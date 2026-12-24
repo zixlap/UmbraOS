@@ -1,0 +1,31 @@
+name: Reportar un error
+description: Algo no funciona como debería
+title: "[Error] "
+body:
+  - type: markdown
+    attributes:
+      value: Los reportes son públicos. No pongas contraseñas ni datos personales.
+  - type: input
+    id: pc
+    attributes:
+      label: ¿Qué PC tienes?
+      placeholder: Marca y modelo, procesador y RAM
+    validations:
+      required: true
+  - type: dropdown
+    id: donde
+    attributes:
+      label: ¿Dónde la estás usando?
+      options:
+        - Probándola desde la USB
+        - Instalada en la PC
+        - Máquina virtual
+    validations:
+      required: true
+  - type: textarea
+    id: que
+    attributes:
+      label: ¿Qué estabas haciendo y qué pasó?
+      description: Si puedes, arrastra aquí una foto o captura.
+    validations:
+      required: true
