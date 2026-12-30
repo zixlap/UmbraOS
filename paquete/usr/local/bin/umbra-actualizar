@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+# Ventana de actualizaciones de UMBRA OS: lista lo pendiente y actualiza con barra de progreso.
+import os, re, subprocess, threading
+import gi
+gi.require_version("Gtk", "3.0"); gi.require_version("Gdk", "3.0")
+from gi.repository import Gtk, Gdk, GLib
+
+import sys as _sy; _sy.path.insert(0, "/usr/local/lib/umbra")
+try: from umbra_color import tinta, color3
+except Exception:                                  # sin el modulo de color: azul UMBRA de siempre
+    def tinta(p, css): p.load_from_data(css if isinstance(css, bytes) else css.encode())
+    def color3(c): return tuple(c)
+GLib.set_prgname("umbra-actualizar"); Gtk.Window.set_default_icon_name("umbra-actualizar")
+
+ENV = dict(os.environ, LC_ALL="C")
+CSS = b"""
+window { background: #0B1330; }
+label { color: #EAF4FF; }
+.titulo { font-size: 20px; font-weight: bold; }
+.sub { color: #7DD3FC; }
+.estado { color: #9db4d8; font-size: 12px; }
+button { background: #14214d; background-image: none; color: #EAF4FF; border: 1px solid #2F6BFF; border-radius: 10px; padding: 8px 16px; box-shadow: none; text-shadow: none; }
+button:hover { background: #2F6BFF; }
+button:disabled { opacity: 0.45; }
+progressbar trough { background: #14214d; border-radius: 8px; min-height: 12px; border: none; }
+progressbar progress { background-image: linear-gradient(90deg, #2F6BFF, #EAF4FF); border-radius: 8px; min-height: 12px; border: none; }
+list, row { background: transparent; color: #EAF4FF; }
+row { padding: 3px 8px; }
+scrolledwindow { background: #0e1838; border: 1px solid #1d2f6b; border-radius: 10px; }
+"""
+
+def parse_upgradable(txt):
+    """Salida de 'apt list --upgradable' -> [(paquete, version_nueva)]."""
+    out = []
+    for l in txt.splitlines():
+        m = re.match(r"^([^/\s]+)/\S+\s+(\S+)\s", l)
+        if m and "upgradable" in l: out.append((m.group(1), m.group(2)))
+    return out
+
+def parse_status(line):
+    """Lineas de APT::Status-Fd ('dlstatus:1:23.5:...' / 'pmstatus:pkg:45.0:...') -> (fraccion 0..1, texto) o None."""
+    p = line.strip().split(":", 3)
+    if len(p) >= 4 and p[0] in ("dlstatus", "pmstatus"):
+        try: return max(0.0, min(1.0, float(p[2]) / 100.0)), p[3]
+        except ValueError: return None
+    return None
+
+def pendientes():
+    try:
+        r = subprocess.run(["apt", "list", "--upgradable"], capture_output=True, text=True, env=ENV, timeout=30).stdout
+    except Exception: return []
+    return parse_upgradable(r)
+
+class Ventana(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="Actualizaciones de UMBRA OS")
+        self.set_default_size(480, 520); self.set_position(Gtk.WindowPosition.CENTER)
+        css = Gtk.CssProvider(); tinta(css, CSS)
+        Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin=22); self.add(box)
+        self.titulo = Gtk.Label(label="Actualizaciones", xalign=0); self.titulo.get_style_context().add_class("titulo"); box.pack_start(self.titulo, False, False, 0)
+        self.sub = Gtk.Label(label="Revisando...", xalign=0); self.sub.get_style_context().add_class("sub"); box.pack_start(self.sub, False, False, 0)
+        self.lista = Gtk.ListBox(); self.lista.set_selection_mode(Gtk.SelectionMode.NONE)
+        sw = Gtk.ScrolledWindow(); sw.set_vexpand(True); sw.add(self.lista); box.pack_start(sw, True, True, 4)
+        self.barra = Gtk.ProgressBar(); box.pack_start(self.barra, False, False, 0)
+        self.estado = Gtk.Label(label="", xalign=0); self.estado.set_ellipsize(3); self.estado.get_style_context().add_class("estado"); box.pack_start(self.estado, False, False, 0)
+        fila = Gtk.Box(spacing=10); box.pack_start(fila, False, False, 4)
+        self.b_buscar = Gtk.Button(label="Buscar ahora"); self.b_buscar.connect("clicked", self.on_buscar)
+        self.b_act = Gtk.Button(label="Actualizar ahora"); self.b_act.connect("clicked", self.on_actualizar)
+        b_cerrar = Gtk.Button(label="Cerrar"); b_cerrar.connect("clicked", lambda *_: self.destroy())
+        fila.pack_start(self.b_buscar, False, False, 0); fila.pack_start(self.b_act, False, False, 0); fila.pack_end(b_cerrar, False, False, 0)
+        self.connect("destroy", Gtk.main_quit); self.ocupado = False
+        self.show_all(); self.refrescar()
+
+    def refrescar(self):
+        self.ocupado = True; self.botones(False); self.sub.set_text("Revisando...")
+        threading.Thread(target=lambda: GLib.idle_add(self.mostrar, pendientes()), daemon=True).start()
+
+    def mostrar(self, pk):
+        for c in self.lista.get_children(): self.lista.remove(c)
+        for n, v in pk[:300]:
+            r = Gtk.ListBoxRow(); h = Gtk.Box(spacing=8); h.pack_start(Gtk.Label(label=n, xalign=0), True, True, 0)
+            lv = Gtk.Label(label=v, xalign=1); lv.get_style_context().add_class("estado"); h.pack_end(lv, False, False, 0); r.add(h); self.lista.add(r)
+        self.lista.show_all(); self.n = len(pk)
+        self.sub.set_text("Tu sistema está al día" if not pk else ("1 actualización disponible" if len(pk) == 1 else f"{len(pk)} actualizaciones disponibles"))
+        self.barra.set_fraction(0.0); self.ocupado = False; self.botones(True); self.b_act.set_sensitive(bool(pk)); return False
+
+    def botones(self, v): self.b_buscar.set_sensitive(v); self.b_act.set_sensitive(v)
+
+    def correr(self, cmd, al_terminar, progreso=False):
+        self.ocupado = True; self.botones(False)
+        def hilo():
+            try:
+                p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=ENV)
+                for l in p.stdout:
+                    r = parse_status(l)
+                    if r and progreso: GLib.idle_add(self.progreso, r[0], r[1])
+                    elif not r and l.strip(): GLib.idle_add(self.estado.set_text, l.strip()[:90])
+                rc = p.wait()
+            except Exception as e: rc = 1; GLib.idle_add(self.estado.set_text, str(e))
+            GLib.idle_add(al_terminar, rc)
+        threading.Thread(target=hilo, daemon=True).start()
+
+    def progreso(self, f, t): self.barra.set_fraction(f); self.estado.set_text(t[:90]); return False
+
+    def on_buscar(self, *_):
+        self.sub.set_text("Buscando novedades..."); self.barra.pulse()
+        pulso = GLib.timeout_add(150, lambda: (self.barra.pulse(), self.ocupado)[1])
+        self.correr(["pkexec", "apt-get", "update"], lambda rc: (self.fin_buscar(rc), False)[1])
+
+    def fin_buscar(self, rc):
+        if rc != 0: self.estado.set_text("No se pudo buscar (¿sin internet o cancelaste la contraseña?)")
+        self.ocupado = False; self.refrescar()
+
+    def on_actualizar(self, *_):
+        self.sub.set_text("Actualizando... no apagues el equipo"); self.barra.set_fraction(0.0)
+        self.correr(["pkexec", "env", "DEBIAN_FRONTEND=noninteractive", "LC_ALL=C", "apt-get", "-y", "--with-new-pkgs",
+                     "-o", "Dpkg::Options::=--force-confold", "-o", "APT::Status-Fd=1", "upgrade"],
+                    lambda rc: (self.fin_actualizar(rc), False)[1], progreso=True)
+
+    def fin_actualizar(self, rc):
+        self.ocupado = False
+        if rc == 0: self.barra.set_fraction(1.0); self.estado.set_text("Listo. Todo actualizado.")
+        else: self.estado.set_text("No se pudo actualizar (¿cancelaste la contraseña o hay otro instalador abierto?)")
+        self.refrescar_tras()
+
+    def refrescar_tras(self):
+        def go():
+            if self.sub.get_text().startswith("Actualizando"): self.sub.set_text("Revisando...")
+            threading.Thread(target=lambda: GLib.idle_add(self.mostrar_final, pendientes()), daemon=True).start(); return False
+        GLib.timeout_add(600, go)
+
+    def mostrar_final(self, pk):
+        bar = self.barra.get_fraction(); est = self.estado.get_text(); self.mostrar(pk)
+        self.barra.set_fraction(bar); self.estado.set_text(est); return False
+
+if __name__ == "__main__":
+    Ventana(); Gtk.main()

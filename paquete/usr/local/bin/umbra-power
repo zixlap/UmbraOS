@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+# Menu de energia de UMBRA OS v3: cinco cristales y la luz dorada de la manta marca el que vas a tocar.
+# Esc o clic fuera = cancelar. Flechas + Enter tambien funcionan.
+import math, os, random, subprocess, sys, time
+import gi
+gi.require_version("Gtk", "3.0"); gi.require_version("Gdk", "3.0"); gi.require_version("PangoCairo", "1.0")
+from gi.repository import Gtk, Gdk, GLib, GdkPixbuf, Pango, PangoCairo
+import cairo
+sys.path.insert(0, "/usr/local/lib/umbra")
+try: from umbra_color import color3, imagen
+except Exception:                                  # sin el modulo de color: azul UMBRA de siempre
+    def color3(c): return tuple(c)
+    def imagen(pb): return pb
+
+LOGO = "/usr/share/umbra/umbra-logo-celeste.png"
+AZUL = color3((47/255, 107/255, 1.0)); CELESTE = color3((125/255, 211/255, 252/255)); HONDO = color3((0.07, 0.13, 0.42)); NOCHE = tuple(c * .8 for c in color3((0.03, 0.05, 0.14)))
+CREMA = (234/255, 244/255, 1.0); ORO = (1.0, 0.78, 0.40)
+ITEMS = [  # nombre, frase, icono, comando
+    ("Bloquear",      "Vuelves en un ratito",             "lock",    ["umbra-lock"]),
+    ("Suspender",     "Duerme y despierta igual",         "moon",    ["xfce4-session-logout", "--suspend"]),
+    ("Apagar",        "Guarda tus cosas primero",         "power",   ["xfce4-session-logout", "--halt"]),
+    ("Reiniciar",     "Apaga y vuelve a encender",        "restart", ["xfce4-session-logout", "--reboot"]),
+    ("Cerrar sesión", "Para que entre otra persona",      "logout",  ["xfce4-session-logout", "--logout"]),
+]
+ALTOS = [196, 232, 268, 232, 196]; ANCHO = 108; PASO = 138
+
+def suave(x): x = max(0.0, min(1.0, x)); return x * x * (3 - 2 * x)
+def rebote(x):
+    x = max(0.0, min(1.0, x)); return 1 + 2.4 * (x - 1) ** 3 + 1.4 * (x - 1) ** 2
+def mezcla(a, b, k): return tuple(a[i] + (b[i] - a[i]) * k for i in range(3))
+def poli(cr, pts):
+    cr.new_path(); cr.move_to(*pts[0])
+    for p in pts[1:]: cr.line_to(*p)
+    cr.close_path()
+
+def icono(cr, k, x, y, r, col, a):
+    cr.save(); cr.set_source_rgba(*col, a); cr.set_line_width(2.8); cr.set_line_cap(cairo.LINE_CAP_ROUND); cr.set_line_join(cairo.LINE_JOIN_ROUND); cr.new_path()
+    if k == "power":
+        cr.arc(x, y + 1, r, -math.pi / 2 + .62, 1.5 * math.pi - .62); cr.stroke(); cr.move_to(x, y - r - 1); cr.line_to(x, y - 2); cr.stroke()
+    elif k == "restart":
+        a0 = math.radians(-20); cr.arc(x, y, r, a0, a0 + math.radians(305)); cr.stroke(); px, py = x + r * math.cos(a0), y + r * math.sin(a0); cr.move_to(px + 1.5, py - 9); cr.line_to(px, py); cr.line_to(px - 9, py - 1); cr.stroke()
+    elif k == "logout":
+        cr.move_to(x - 1, y - r); cr.line_to(x - r, y - r); cr.line_to(x - r, y + r); cr.line_to(x - 1, y + r); cr.stroke(); cr.move_to(x - 5, y); cr.line_to(x + r + 1, y); cr.stroke(); cr.move_to(x + r - 6, y - 7); cr.line_to(x + r + 1, y); cr.line_to(x + r - 6, y + 7); cr.stroke()
+    elif k == "moon":
+        cr.push_group(); cr.set_source_rgb(*col); cr.arc(x, y, r, 0, 7); cr.fill(); cr.set_operator(cairo.OPERATOR_DEST_OUT); cr.arc(x + r * .55, y - r * .4, r * .82, 0, 7); cr.fill(); cr.pop_group_to_source(); cr.paint_with_alpha(a)
+    elif k == "lock":
+        cr.rectangle(x - r * .8, y - r * .05, r * 1.6, r * 1.05); cr.stroke(); cr.arc(x, y - r * .05, r * .5, math.pi, 2 * math.pi); cr.stroke(); cr.arc(x, y + r * .45, 2.2, 0, 7); cr.fill()
+    cr.restore()
+
+def texto(cr, t, x, y, tam, col, a, peso=500):
+    l = PangoCairo.create_layout(cr); f = Pango.FontDescription("Inter"); f.set_absolute_size(tam * Pango.SCALE); f.set_weight(peso); l.set_font_description(f); l.set_text(t, -1); w, h = l.get_pixel_size(); cr.set_source_rgba(*col, a); cr.move_to(x - w / 2, y - h / 2); PangoCairo.show_layout(cr, l); cr.new_path()
+
+def facetas(w, h):
+    """las caras del cristal (centro en 0,0): puntos y cuanta luz recibe cada una"""
+    a, b = w / 2, h / 2; hs, hi = min(46, h * .2), min(58, h * .25); T, B = (-a * .12, -b), (a * .1, b); I1, I2, D1, D2 = (-a, -b + hs), (-a, b - hi), (a, -b + hs * 1.25), (a, b - hi * .8); C1, C2 = (-a * .2, -b + hs * 1.7), (-a * .12, b - hi * 1.35)
+    return [T, D1, D2, B, I2, I1], [([T, I1, C1], .95), ([T, C1, D1], .62), ([I1, I2, C2, C1], .46), ([C1, C2, D2, D1], .24), ([I2, B, C2], .32), ([C2, B, D2], .10)]
+
+def cristal(cr, x, y, w, h, luz, a):
+    """luz 0..1: apagado o tocado"""
+    borde, caras = facetas(w, h); cr.save(); cr.translate(x, y)
+    if luz > .02:
+        cr.save(); cr.scale(1, h / w * .75); g = cairo.RadialGradient(0, 0, w * .3, 0, 0, w * 1.35); g.add_color_stop_rgba(0, *AZUL, .60 * luz * a); g.add_color_stop_rgba(1, *AZUL, 0); cr.set_source(g); cr.arc(0, 0, w * 1.35, 0, 7); cr.fill(); cr.restore()
+    for pts, v in caras:
+        q = mezcla(HONDO, AZUL, min(1, v * 1.25)) if v < .8 else mezcla(AZUL, CELESTE, .7); q = mezcla(q, mezcla(AZUL, CELESTE, v), luz * .75); g = cairo.LinearGradient(*pts[0], *pts[2]); al = (.34 + .46 * luz + .16 * v) * a
+        g.add_color_stop_rgba(0, *mezcla(q, (1, 1, 1), .10 + .16 * luz), al); g.add_color_stop_rgba(1, *q, al * .82); poli(cr, pts); cr.set_source(g); cr.fill_preserve(); cr.set_source_rgba(*mezcla(CELESTE, (1, 1, 1), .3), (.10 + .22 * luz) * a); cr.set_line_width(1); cr.stroke()
+    poli(cr, borde); cr.set_source_rgba(*mezcla(CELESTE, (1, 1, 1), .35 * luz), (.34 + .56 * luz) * a); cr.set_line_width(1.5); cr.set_line_join(cairo.LINE_JOIN_ROUND); cr.stroke(); cr.restore()
+
+def dorado(cr, x, y, r, a):
+    if a < .01: return
+    g = cairo.RadialGradient(x, y, 1, x, y, r * 4.2); g.add_color_stop_rgba(0, *ORO, .50 * a); g.add_color_stop_rgba(1, *ORO, 0); cr.set_source(g); cr.arc(x, y, r * 4.2, 0, 7); cr.fill()
+    cr.save(); cr.translate(x, y); cr.rotate(.30); A, B, C, D, M = (0, -r * 1.35), (r, 0), (0, r * 1.35), (-r, 0), (r * .1, -r * .1)
+    for p, q in (((A, B, C, D), (1.0, .78, .40)), ((A, B, M), (1.0, .91, .72)), ((C, D, M), (.94, .59, .23)), ((D, A, M), (1.0, .85, .55))): poli(cr, p); cr.set_source_rgba(*q, a); cr.fill()
+    cr.restore()
+
+random.seed(4); POLVO = [(random.random(), random.random(), random.uniform(1.5, 5), random.uniform(6, 20), random.uniform(0, 6.3)) for _ in range(34)]
+
+def saludo():
+    h = time.localtime().tm_hour
+    return "¿Ya te vas a dormir?" if h >= 22 or h < 5 else "¿Ya te vas?"
+def encendida():
+    try: m = int(float(open("/proc/uptime").read().split()[0]) // 60)
+    except Exception: return ""
+    return "Llevas %s con la PC encendida" % (("%d día%s" % (m // 1440, "" if m < 2880 else "s")) if m >= 1440 else "%d h %02d min" % (m // 60, m % 60) if m >= 60 else "%d minuto%s" % (m, "" if m == 1 else "s"))
+
+class Escena:
+    def __init__(self, W, H):
+        self.W, self.H = W, H; self.e = min(1.25, W / 860.0, H / 760.0); self.hv = [0.0] * 5; self.sel = -1; self.oro = None; self.oa = 0.0; self.fon = None; self.sal, self.enc = saludo(), encendida()
+    def centro(self, i): return self.W / 2 + (i - 2) * PASO * self.e, self.H / 2 + 66 * self.e
+    def avanza(self):
+        for i in range(5): self.hv[i] += ((1.0 if i == self.sel else 0.0) - self.hv[i]) * .22
+        if self.sel >= 0:
+            x, y = self.centro(self.sel); m = (x, y - (ALTOS[self.sel] / 2 + 40) * self.e)
+            if self.oro is None: self.oro = (self.W / 2, self.H / 2 - 215 * self.e)
+            self.oro = tuple(self.oro[k] + (m[k] - self.oro[k]) * .20 for k in (0, 1))
+        self.oa += ((1.0 if self.sel >= 0 else 0.0) - self.oa) * .2
+    def toca(self, mx, my):
+        for i in range(5):
+            x, y = self.centro(i); w, h = (ANCHO + 14) * self.e / 2, (ALTOS[i] + 26) * self.e / 2
+            if abs(mx - x) <= w and y - h <= my <= y + h: return i
+        return -1
+    def dibujar(self, cr, t, logo, comp):
+        W, H, e = self.W, self.H, self.e; a = suave(t / .28); cr.set_operator(cairo.OPERATOR_SOURCE)
+        if self.fon is None:               # el fondo se pinta una sola vez: asi va fluido en PCs viejas
+            self.fon = cr.get_target().create_similar(cairo.CONTENT_COLOR_ALPHA, int(W), int(H)); c = cairo.Context(self.fon); c.set_source_rgba(*NOCHE, .90 if comp else 1); c.paint(); g = cairo.RadialGradient(W / 2, H * .62, 10, W / 2, H * .62, 620 * e); g.add_color_stop_rgba(0, *AZUL, .24); g.add_color_stop_rgba(1, *AZUL, 0); c.set_source(g); c.paint()
+        if comp and a < 1: cr.set_source_rgba(0, 0, 0, 0); cr.paint()
+        cr.set_source_surface(self.fon, 0, 0); cr.paint() if a >= 1 or not comp else cr.paint_with_alpha(a)
+        cr.set_operator(cairo.OPERATOR_OVER)
+        for px, py, r, v, f in POLVO:      # esquirlas que suben despacio
+            x, y, k = (px * W + 14 * math.sin(t * .5 + f)), (py * H - v * t) % H, r * e; poli(cr, [(x, y - k * 1.5), (x + k, y), (x, y + k * 1.5), (x - k, y)]); cr.set_source_rgba(*CELESTE, (.10 + .10 * math.sin(t * 1.3 + f)) * a); cr.fill()
+        cx, ly = W / 2, H / 2 - (258 - 4 * math.sin(t * 1.5)) * e
+        if logo is not None:
+            s = 104 * e * rebote(t / .55) / logo.get_width(); g = cairo.RadialGradient(cx, ly, 4, cx, ly, 120 * e); g.add_color_stop_rgba(0, *AZUL, .40 * a); g.add_color_stop_rgba(1, *AZUL, 0); cr.set_source(g); cr.arc(cx, ly, 120 * e, 0, 7); cr.fill()
+            if s > .001: cr.save(); cr.translate(cx, ly); cr.scale(s, s); cr.set_source_surface(logo, -logo.get_width() / 2, -logo.get_height() / 2); cr.paint_with_alpha(a); cr.restore()
+        for i, it in sorted(enumerate(ITEMS), key=lambda q: self.hv[q[0]]):      # el tocado, encima
+            p = (t - .06 - abs(i - 2) * .07) / .5; k = rebote(p); al = suave(p * 1.6); h = self.hv[i]; x, y = self.centro(i); y += 90 * e * (1 - k) - 10 * e * h; w, hh = ANCHO * e * (1 + .06 * h), ALTOS[i] * e * (1 + .06 * h)
+            if al <= 0: continue
+            cristal(cr, x, y, w, hh, h, al); icono(cr, it[2], x, y - 4 * e, 16 * e * (1 + .10 * h), mezcla(CREMA, (1, 1, 1), h), al * (.86 + .14 * h)); by = self.centro(i)[1] + (ALTOS[i] / 2 + 26) * e
+            texto(cr, it[0], x, by + 4 * e * h, 14.5 * e, mezcla(CREMA, (1, 1, 1), h), al * (.62 + .38 * h), 700 if h > .5 else 500)
+        texto(cr, self.sal, cx, H / 2 - 182 * e, 25 * e, (1, 1, 1), a, 700); texto(cr, self.enc, cx, H / 2 - 154 * e, 13.5 * e, mezcla(CELESTE, CREMA, .5), .70 * a)
+        if self.oro: dorado(cr, self.oro[0], self.oro[1] + 3 * math.sin(t * 3), 8.5 * e, self.oa * a)
+        j = self.sel; fr = ITEMS[j][1] if j >= 0 else "Flechas y Enter para elegir · Esc para quedarte"
+        texto(cr, fr, cx, H / 2 + 276 * e, 14 * e, ORO if j >= 0 else mezcla(CELESTE, CREMA, .5), (.95 if j >= 0 else .55) * a, 500)
+
+class Menu(Gtk.Window):
+    def __init__(self):
+        super().__init__(type=Gtk.WindowType.POPUP); scr = self.get_screen(); vis = scr.get_rgba_visual(); self.comp = bool(vis and scr.is_composited())
+        if self.comp: self.set_visual(vis)
+        self.set_app_paintable(True); self.set_decorated(False); d = Gdk.Display.get_default(); m = d.get_primary_monitor() or d.get_monitor(0); g = m.get_geometry()
+        self.move(g.x, g.y); self.set_default_size(g.width, g.height); self.resize(g.width, g.height); self.es = Escena(g.width, g.height); self.t0 = time.monotonic(); self.t = 0.0
+        try: self.logo = Gdk.cairo_surface_create_from_pixbuf(imagen(GdkPixbuf.Pixbuf.new_from_file_at_size(LOGO, 260, 260)), 1, None)
+        except Exception: self.logo = None
+        self.add_events(Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.KEY_PRESS_MASK)
+        self.connect("draw", self.on_draw); self.connect("motion-notify-event", self.on_motion); self.connect("button-press-event", self.on_click); self.connect("key-press-event", self.on_key); GLib.timeout_add(16, self.tick)
+    def tick(self): self.t = time.monotonic() - self.t0; self.es.avanza(); self.queue_draw(); return True
+    def on_draw(self, _w, cr): self.es.dibujar(cr, self.t, self.logo, self.comp); return False
+    def on_motion(self, _w, e): self.es.sel = self.es.toca(e.x, e.y)
+    def on_click(self, _w, e):
+        i = self.es.toca(e.x, e.y); self.activar(i) if i >= 0 else Gtk.main_quit()
+    def activar(self, i): self.hide(); subprocess.Popen(ITEMS[i][3], start_new_session=True); Gtk.main_quit()
+    def on_key(self, _w, e):
+        k = e.keyval; s = self.es.sel; n = len(ITEMS)
+        if k == Gdk.KEY_Escape: Gtk.main_quit()
+        elif k in (Gdk.KEY_Right, Gdk.KEY_Down, Gdk.KEY_Tab): self.es.sel = 0 if s < 0 else (s + 1) % n
+        elif k in (Gdk.KEY_Left, Gdk.KEY_Up): self.es.sel = n - 1 if s < 0 else (s - 1) % n
+        elif k in (Gdk.KEY_Return, Gdk.KEY_KP_Enter) and s >= 0: self.activar(s)
+        return True
+
+def main():
+    m = Menu(); m.show_all()
+    GLib.timeout_add(150, lambda: (m.get_window() and Gdk.Seat.grab(Gdk.Display.get_default().get_default_seat(), m.get_window(), Gdk.SeatCapabilities.ALL, True, None, None, None, None)) and False)
+    Gtk.main()
+if __name__ == "__main__": main()

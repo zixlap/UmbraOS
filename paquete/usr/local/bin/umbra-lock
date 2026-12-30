@@ -1,0 +1,24 @@
+#!/bin/sh
+# Bloquea la pantalla con xsecurelock y la pantalla UMBRA.
+export XSECURELOCK_SAVER=saver_umbra
+export XSECURELOCK_BLANK_TIMEOUT=-1
+export XSECURELOCK_SHOW_DATETIME=0
+export XSECURELOCK_SHOW_USERNAME=0
+export XSECURELOCK_SHOW_HOSTNAME=0
+export XSECURELOCK_SHOW_KEYBOARD_LAYOUT=0
+export XSECURELOCK_PASSWORD_PROMPT=asterisks
+export XSECURELOCK_AUTH_BACKGROUND_COLOR='#0e1a3d'
+export XSECURELOCK_AUTH_FOREGROUND_COLOR='#eaf4ff'
+# el cuadro de la clave toma el color del tema (si algo falla, queda el azul de arriba)
+C=$(timeout 2 python3 -c 'import sys; sys.path.insert(0, "/usr/local/lib/umbra"); from umbra_color import color3; print("#%02x%02x%02x" % tuple(round(x * 255) for x in color3((14 / 255, 26 / 255, 61 / 255))))' 2>/dev/null)
+case "$C" in '#'[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) export XSECURELOCK_AUTH_BACKGROUND_COLOR="$C" ;; esac
+export XSECURELOCK_AUTH_WARNING_COLOR='#ff6b6b'
+# Traduce el cuadro de contrasena. UMBRA_LOCK_PLAIN=1 lo desactiva (respaldo).
+[ -x /usr/libexec/xsecurelock/authproto_umbra ] && [ -z "$UMBRA_LOCK_PLAIN" ] && export XSECURELOCK_AUTHPROTO=authproto_umbra
+# Fondo cristal: foto borrosa del escritorio para detras de la pantalla de bloqueo (si algo falla, se usa el fondo normal).
+# Para desactivarlo: echo 0 > ~/.config/umbra/bloqueo-cristal      (o UMBRA_LOCK_PLAIN=1)
+UMBRA_BG="${XDG_RUNTIME_DIR:-/tmp}/umbra-lock-bg.png"; rm -f "$UMBRA_BG"
+if [ -z "$UMBRA_LOCK_PLAIN" ] && [ "$(cat "$HOME/.config/umbra/bloqueo-cristal" 2>/dev/null)" != "0" ] && [ -x /usr/local/bin/umbra-lock-fondo ]; then
+  timeout 4 /usr/local/bin/umbra-lock-fondo >/dev/null 2>&1
+fi
+xsecurelock "$@"; rc=$?; rm -f "$UMBRA_BG"; exit $rc

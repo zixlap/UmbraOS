@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+# UMBRA: pantallas duplicadas sin errores (proyector, TV).
+#   umbra-pantallas vigilar   -> (inicio de sesion) espera a que conecten/desconecten una pantalla y ajusta solo
+#   umbra-pantallas auto      -> lo que hace al detectar un cambio (respeta el interruptor de Ajustes)
+#   umbra-pantallas duplicar  -> duplica ya, en la mejor resolucion comun (o escalando si no hay comun)
+#   umbra-pantallas restaurar -> vuelve a poner la resolucion, los Hz y el giro elegidos en Ajustes
+#   umbra-pantallas plan      -> solo muestra lo que haria, sin cambiar nada
+# Regla de oro: las dos pantallas muestran EXACTAMENTE la misma imagen, asi el clic cae donde se ve el boton.
+import hashlib, json, os, re, sys, time, subprocess
+CONF = os.path.expanduser("~/.config/umbra"); RUN = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+SIGF = os.path.join(RUN, "umbra-pantallas.sig"); LOG = os.path.expanduser("~/.cache/umbra/pantallas.log")
+INTERNA = re.compile(r"^(eDP|LVDS|DSI)", re.I)
+
+def log(t):
+    try: os.makedirs(os.path.dirname(LOG), exist_ok=True); open(LOG, "a").write(time.strftime("%F %T ") + t + "\n")
+    except Exception: pass
+def activado():
+    try: return open(os.path.join(CONF, "pantallas-auto")).read().strip() != "0"
+    except Exception: return True          # por defecto: encendido
+def xrandr_query(texto=None):
+    if texto is None: texto = subprocess.run(["xrandr", "--query"], capture_output=True, text=True, timeout=10).stdout
+    sal, act = [], None
+    for l in texto.splitlines():
+        m = re.match(r"^(\S+) (connected|disconnected)(?: (primary))?(?: (\d+)x(\d+)\+(-?\d+)\+(-?\d+))?", l)
+        if m:
+            g = tuple(int(m.group(i)) for i in (4, 5, 6, 7)) if m.group(4) else None
+            act = dict(nombre=m.group(1), conectada=m.group(2) == "connected", primaria=bool(m.group(3)), geom=g, modos=[], pref=None, actual=None)
+            sal.append(act); continue
+        m = re.match(r"^\s+(\d+)x(\d+)i?\s+(.*)$", l)
+        if m and act is not None:
+            wh = (int(m.group(1)), int(m.group(2)))
+            if wh not in act["modos"]: act["modos"].append(wh)
+            if "+" in m.group(3) and act["pref"] is None: act["pref"] = wh
+            if "*" in m.group(3): act["actual"] = wh
+    for s in sal:
+        if s["pref"] is None and s["modos"]: s["pref"] = max(s["modos"], key=lambda m: m[0] * m[1])
+    return sal
+def fmt(m): return "%dx%d" % m
+def plan_duplicar(sal):
+    con = [s for s in sal if s["conectada"] and s["modos"]]
+    if len(con) != 2: return None, "hay %d pantallas conectadas (solo se duplica con 2)" % len(con)
+    P = next((s for s in con if INTERNA.match(s["nombre"])), None) or next((s for s in con if s["primaria"]), None) or con[0]
+    S = next(s for s in con if s is not P)
+    asp = P["pref"][0] / P["pref"][1]
+    comunes = [m for m in P["modos"] if m in S["modos"] and m[0] >= 1024 and m[1] >= 576]
+    if comunes:
+        m = max(comunes, key=lambda m: (abs(m[0] / m[1] - asp) < 0.03, m[0] * m[1]))
+        cmd = ["xrandr", "--output", P["nombre"], "--mode", fmt(m), "--pos", "0x0", "--primary", "--scale", "1x1",
+               "--output", S["nombre"], "--mode", fmt(m), "--same-as", P["nombre"], "--scale", "1x1"]
+        return cmd, "duplicar en %s (resolucion comun de %s y %s)" % (fmt(m), P["nombre"], S["nombre"])
+    cmd = ["xrandr", "--output", P["nombre"], "--mode", fmt(P["pref"]), "--pos", "0x0", "--primary", "--scale", "1x1",
+           "--output", S["nombre"], "--mode", fmt(S["pref"]), "--same-as", P["nombre"], "--scale-from", fmt(P["pref"])]
+    return cmd, "duplicar escalando: %s en %s, %s muestra lo mismo escalado" % (P["nombre"], fmt(P["pref"]), S["nombre"])
+def plan_uno(sal):
+    con = [s for s in sal if s["conectada"]]
+    if len(con) != 1: return None, "no es el caso de una sola pantalla"
+    P = con[0]; cmd = ["xrandr", "--output", P["nombre"], "--auto", "--pos", "0x0", "--primary", "--scale", "1x1"]
+    for s in sal:
+        if not s["conectada"] and s["geom"]: cmd += ["--output", s["nombre"], "--off"]   # la que se desconecto pero seguia encendida
+    return cmd, "una sola pantalla: %s en su resolucion normal" % P["nombre"]
+# ---- lo que la persona eligio en Ajustes -> Pantalla (resolucion, Hz y giro) se vuelve a poner al iniciar sesion
+GUARDADO = os.path.join(CONF, "pantalla.json")
+def edids(texto=None):
+    """identifica cada pantalla por sus datos de fabrica: si conectan OTRA en el mismo puerto, no se le aplica lo guardado"""
+    if texto is None: texto = subprocess.run(["xrandr", "--props"], capture_output=True, text=True, timeout=10).stdout
+    d, act, leyendo = {}, None, False
+    for l in texto.splitlines():
+        m = re.match(r"^(\S+) (connected|disconnected)", l)
+        if m: act = m.group(1); leyendo = False; d[act] = ""; continue
+        if re.match(r"^\s+EDID:", l): leyendo = True; continue
+        if leyendo and re.match(r"^\s+[0-9a-fA-F]{32}\s*$", l): d[act] += l.strip().lower()
+        else: leyendo = False
+    return {k: hashlib.sha256(v.encode()).hexdigest()[:16] if v else "" for k, v in d.items()}
+def ordenes_guardadas(texto, guardado, ed):
+    """una orden de xrandr por pantalla, solo si sigue siendo la misma y todavia ofrece esa resolucion y esos Hz"""
+    sal = [s for s in xrandr_query(texto) if s["conectada"] and s["geom"]]; res = []
+    if len(sal) > 1 and len({(s["geom"][2], s["geom"][3]) for s in sal}) == 1: return []      # duplicadas: no se tocan
+    hz, act = {}, None
+    for l in texto.splitlines():
+        m = re.match(r"^(\S+) (connected|disconnected)", l)
+        if m: act = m.group(1); continue
+        m = re.match(r"^\s+(\d+x\d+)\s+(.*)$", l)
+        if m and act: hz.setdefault((act, m.group(1)), []).extend(re.findall(r"\d+\.\d+", m.group(2)))
+    for s in sal:
+        g = guardado.get(s["nombre"])
+        if not isinstance(g, dict) or g.get("edid", "") != ed.get(s["nombre"], ""): continue
+        k = (s["nombre"], str(g.get("modo")))
+        if k not in hz or g.get("rot") not in ("normal", "left", "right", "inverted"): continue
+        cmd = ["xrandr", "--output", s["nombre"], "--mode", g["modo"]]
+        if g.get("hz") in hz[k]: cmd += ["--rate", g["hz"]]
+        res.append(cmd + ["--rotate", g["rot"]])
+    return res
+def restaurar():
+    try: g = json.load(open(GUARDADO))
+    except Exception: return
+    if not isinstance(g, dict): return
+    texto = subprocess.run(["xrandr", "--query"], capture_output=True, text=True, timeout=10).stdout
+    for cmd in ordenes_guardadas(texto, g, edids()): aplicar(cmd, "lo que elegiste en Ajustes: " + " ".join(cmd[2:]))
+def firma(sal): return ",".join(sorted(s["nombre"] for s in sal if s["conectada"]))
+def es_espejo(sal):
+    con = [s for s in sal if s["conectada"]]
+    return len(con) == 2 and all(s["geom"] for s in con) and len({(s["geom"][2], s["geom"][3]) for s in con}) == 1
+def aplicar(cmd, motivo):
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+    log("%s -> %s %s" % (motivo, "ok" if r.returncode == 0 else "ERROR", (r.stderr or "").strip()[:200])); return r.returncode == 0
+
+def auto():
+    time.sleep(2)                                   # deja que el sistema termine de detectar la pantalla
+    if not activado(): return
+    sal = xrandr_query(); f = firma(sal)
+    try: antes = open(SIGF).read().strip()
+    except Exception: antes = None
+    if f == antes: return                           # nada se conecto ni desconecto (por ejemplo, un cambio nuestro)
+    open(SIGF, "w").write(f)
+    n = len([s for s in sal if s["conectada"]])
+    if n == 2:
+        cmd, motivo = plan_duplicar(sal)
+        if cmd and aplicar(cmd, motivo):
+            time.sleep(3); sal2 = xrandr_query()   # si otro programa cambio la configuracion justo despues, se corrige una vez
+            if firma(sal2) == f and not es_espejo(sal2):
+                cmd2, m2 = plan_duplicar(sal2)
+                if cmd2: aplicar(cmd2, m2 + " (segundo intento)")
+    elif n == 1:
+        cmd, motivo = plan_uno(sal)
+        if cmd: aplicar(cmd, motivo)
+        restaurar()
+
+def vigilar():
+    try: open(SIGF, "w").write(firma(xrandr_query()))   # al iniciar sesion se respeta como esta; solo se actua en cambios
+    except Exception: pass
+    try: restaurar()
+    except Exception as e: log("restaurar: %s" % e)
+    p = subprocess.Popen(["udevadm", "monitor", "--udev", "--subsystem-match=drm"], stdout=subprocess.PIPE, text=True)
+    import threading
+    estado = {"hijo": None, "pendiente": False}; candado = threading.Lock()
+    def lanzar():
+        with candado:
+            h = estado["hijo"]
+            if h is not None and h.poll() is None: estado["pendiente"] = True; return   # ya hay un ajuste en curso
+            estado["pendiente"] = False
+            estado["hijo"] = subprocess.Popen([sys.executable, os.path.abspath(__file__), "auto"])
+        def esperar(h):
+            h.wait()
+            if estado["pendiente"]: lanzar()           # llego otro aviso mientras ajustaba: se revisa otra vez
+        threading.Thread(target=esperar, args=(estado["hijo"],), daemon=True).start()
+    for l in p.stdout:
+        if "change" in l.split(): lanzar()
+
+if __name__ == "__main__":
+    accion = sys.argv[1] if len(sys.argv) > 1 else "plan"
+    if accion == "vigilar": vigilar()
+    elif accion == "auto": auto()
+    elif accion == "restaurar": restaurar()
+    elif accion == "edid": print(edids().get(sys.argv[2] if len(sys.argv) > 2 else "", ""))
+    elif accion == "duplicar":
+        cmd, motivo = plan_duplicar(xrandr_query()); print(motivo)
+        if cmd: sys.exit(0 if aplicar(cmd, motivo + " (manual)") else 1)
+        sys.exit(1)
+    else:
+        sal = xrandr_query()
+        for s in sal:
+            if s["conectada"]: print("%-10s conectada  preferida %s  actual %s  (%d modos)" % (s["nombre"], s["pref"] and fmt(s["pref"]), s["actual"] and fmt(s["actual"]), len(s["modos"])))
+        for fn in (plan_duplicar, plan_uno):
+            cmd, motivo = fn(sal); print("-", motivo); print("  " + " ".join(cmd)) if cmd else None

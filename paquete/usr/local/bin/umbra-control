@@ -1,0 +1,713 @@
+#!/usr/bin/env python3
+# Centro de control de UMBRA OS: saludo, accesos, volumen, brillo, Wi-Fi, Bluetooth, No molestar, Luz nocturna,
+# Modo juego, Modo avion, pantallas y rendimiento. Queda cargado en segundo plano para abrir al instante.
+import os, re, sys, glob, math, shutil, signal, subprocess, threading, time
+import gi
+gi.require_version("Gtk", "3.0"); gi.require_version("Gdk", "3.0")
+from gi.repository import Gtk, Gdk, GLib
+
+import sys as _sy; _sy.path.insert(0, "/usr/local/lib/umbra")
+try: from umbra_color import tinta, color3
+except Exception:                                  # sin el modulo de color: azul UMBRA de siempre
+    def tinta(p, css): p.load_from_data(css if isinstance(css, bytes) else css.encode())
+    def color3(c): return tuple(c)
+import cairo
+
+# rfkill vive en /usr/sbin, que no esta en el PATH de un usuario normal
+for _d in ("/usr/sbin", "/sbin"):
+    if _d not in os.environ.get("PATH", "").split(":"): os.environ["PATH"] = os.environ.get("PATH", "") + ":" + _d
+RUN = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+ACKF = os.path.join(RUN, "umbra-control.ack"); LOGF = os.path.expanduser("~/.cache/umbra/control.log"); PIDF = os.path.join(RUN, "umbra-control.pid"); CLOSEDF = os.path.join(RUN, "umbra-control.closed"); PREVF = os.path.join(RUN, "umbra-control.perfil-previo")
+W = 400
+CREMA = (234/255, 244/255, 1.0); CELESTE = (125/255, 211/255, 252/255); APAGADO = (110/255, 130/255, 175/255); AZUL = (47/255, 107/255, 1.0)
+NOCTURNA = "1.0:0.82:0.62"
+
+# --- helpers (sin GTK, se pueden probar solas) ---
+def run(args, timeout=3):
+    try: return subprocess.run(args, capture_output=True, text=True, timeout=timeout, env=dict(os.environ, LC_ALL="C.UTF-8", LANGUAGE="")).stdout
+    except Exception: return ""
+
+def estado_wifi():
+    """(hay_wifi, encendido, ssid_o_None)"""
+    out = run(["nmcli", "-t", "-f", "TYPE,STATE,CONNECTION", "device"]); hay = False; ssid = None
+    for l in out.splitlines():
+        p = re.split(r"(?<!\\):", l, maxsplit=2)
+        if p and p[0] == "wifi":
+            hay = True
+            if len(p) >= 3 and p[1] == "connected": ssid = p[2].replace("\\:", ":")
+    return hay, run(["nmcli", "radio", "wifi"]).strip() == "enabled", ssid
+
+def estado_bluetooth():
+    out = run(["rfkill", "list", "bluetooth"])
+    if "Soft blocked" not in out: return False, False
+    return True, not ("Soft blocked: yes" in out or "Hard blocked: yes" in out)
+
+def estado_avion():
+    """(hay_radios, modo_avion_activo): activo = todos los radios bloqueados por software"""
+    est = re.findall(r"Soft blocked: (yes|no)", run(["rfkill", "list"]))
+    return bool(est), bool(est) and all(e == "yes" for e in est)
+
+def temp_cpu():
+    """grados C del procesador leyendo /sys (sin programas externos), o None si no hay sensor"""
+    prefer = ("k10temp", "coretemp", "zenpower", "cpu_thermal", "x86_pkg_temp", "acpitz")
+    mejor = None
+    try:
+        for d in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+            try: nom = open(d + "/name").read().strip()
+            except Exception: continue
+            if nom not in prefer: continue
+            try: v = int(open(d + "/temp1_input").read().strip()) / 1000.0
+            except Exception: continue
+            if 1 <= v <= 130 and (mejor is None or prefer.index(nom) < mejor[0]): mejor = (prefer.index(nom), v)
+        if mejor is None:
+            for d in sorted(glob.glob("/sys/class/thermal/thermal_zone*")):
+                try:
+                    t = open(d + "/type").read().strip(); v = int(open(d + "/temp").read().strip()) / 1000.0
+                except Exception: continue
+                if t in prefer and 1 <= v <= 130 and (mejor is None or prefer.index(t) < mejor[0]): mejor = (prefer.index(t), v)
+    except Exception: return None
+    return None if mejor is None else int(round(mejor[1]))
+
+def bateria():
+    """(porcentaje, cargando) de la primera bateria, o None en un equipo de escritorio"""
+    for d in sorted(glob.glob("/sys/class/power_supply/BAT*")):
+        try:
+            cap = int(open(d + "/capacity").read().strip()); est = open(d + "/status").read().strip().lower()
+            return max(0, min(100, cap)), est in ("charging", "full")
+        except Exception: continue
+    return None
+
+def estado_dnd():
+    return run(["xfconf-query", "-c", "xfce4-notifyd", "-p", "/do-not-disturb"]).strip() == "true"
+
+def parse_xrandr(txt):
+    sal = []; act = None
+    for l in txt.splitlines():
+        m = re.match(r"^(\S+) (connected|disconnected)(?: (primary))?(?: (\d+)x(\d+)\+(-?\d+)\+(-?\d+))?", l)
+        if m:
+            g = tuple(int(m.group(i)) for i in (4, 5, 6, 7)) if m.group(4) else None
+            act = dict(nombre=m.group(1), conectada=m.group(2) == "connected", primaria=bool(m.group(3)), geom=g, modos=[]); sal.append(act); continue
+        m = re.match(r"^\s+(\d+)x(\d+)", l)
+        if m and act is not None:
+            wh = (int(m.group(1)), int(m.group(2)))
+            if wh not in act["modos"]: act["modos"].append(wh)
+    return sal
+
+def pantallas(txt=None):
+    con = [s for s in parse_xrandr(txt if txt is not None else run(["xrandr", "--query"])) if s["conectada"]]
+    if len(con) < 2: return None, None, None
+    prin = next((s for s in con if s["primaria"]), None) or next((s for s in con if re.match(r"(eDP|LVDS|DSI)", s["nombre"])), None) or con[0]
+    sec = next(s for s in con if s is not prin)
+    if not sec["geom"]: modo = "solo"
+    elif prin["geom"] and prin["geom"][2:] == sec["geom"][2:]: modo = "duplicar"
+    else: modo = "extender"
+    return prin, sec, modo
+
+def comandos_pantalla(accion, prin, sec):
+    P, S = prin["nombre"], sec["nombre"]
+    if accion == "extender": return [["xrandr", "--output", P, "--auto", "--output", S, "--auto", "--right-of", P]]
+    if accion == "solo": return [["xrandr", "--output", S, "--off", "--output", P, "--auto"]]
+    if accion == "duplicar":
+        comunes = [m for m in prin["modos"] if m in sec["modos"]]
+        if comunes:
+            w, h = max(comunes, key=lambda m: m[0] * m[1]); mo = "%dx%d" % (w, h)
+            return [["xrandr", "--output", P, "--mode", mo, "--pos", "0x0", "--output", S, "--mode", mo, "--pos", "0x0"]]
+        w, h = (prin["geom"] or prin["modos"][0] + (0, 0))[:2]
+        return [["xrandr", "--output", P, "--auto", "--output", S, "--auto", "--same-as", P, "--scale-from", "%dx%d" % (w, h)]]
+    return []
+
+def leer_volumen():
+    v = re.findall(r"(\d+)%", run(["pactl", "get-sink-volume", "@DEFAULT_SINK@"]))
+    m = run(["pactl", "get-sink-mute", "@DEFAULT_SINK@"]).lower()
+    return (min(int(v[0]), 100), ("yes" in m or "si" in m)) if v else (None, False)
+
+def backlight():
+    for d in glob.glob("/sys/class/backlight/*"):
+        try: return os.path.basename(d), int(open(d + "/brightness").read()), max(1, int(open(d + "/max_brightness").read()))
+        except Exception: continue
+    return None
+
+def info_pantalla(vtxt):
+    """De 'xrandr --verbose': (salidas conectadas, brillo del primero 0..1 o None, gamma azul del primero o None)"""
+    cur = None; outs = []; br = None; az = None
+    for l in vtxt.splitlines():
+        m = re.match(r"^(\S+) connected", l)
+        if m: cur = m.group(1); outs.append(cur); continue
+        if cur and cur == outs[0]:
+            m = re.match(r"^\s+Brightness:\s*([\d.]+)", l)
+            if m and br is None: br = float(m.group(1))
+            m = re.match(r"^\s+Gamma:\s*([\d.]+):([\d.]+):([\d.]+)", l)
+            if m and az is None: az = float(m.group(3))
+    return outs, br, az
+
+def leer_brillo(vtxt):
+    """dict(tipo='hw'|'sw', ...) o None. hw = control del portatil; sw = por software (xrandr), sirve en cualquier monitor."""
+    bl = backlight()
+    if bl: return dict(tipo="hw", nombre=bl[0], max=bl[2], pct=round(bl[1] * 100 / bl[2]))
+    outs, br, _ = info_pantalla(vtxt)
+    return dict(tipo="sw", outs=outs, pct=round((br if br is not None else 1.0) * 100)) if outs else None
+
+def perfiles():
+    out = run(["powerprofilesctl", "list"]); lista = re.findall(r"^[ *]*([a-z-]+):\s*$", out, re.M)
+    return lista, run(["powerprofilesctl", "get"]).strip()
+
+def nombre_usuario():
+    u = GLib.get_user_name() or ""; n = (GLib.get_real_name() or "").split(",")[0].strip()
+    if u in ("user", "live") or not n or n == "Unknown" or n.lower().startswith("debian"): return "UMBRA"   # sesion live
+    n = n.split()[0]
+    return n[:1].upper() + n[1:]
+# --- fin helpers ---
+
+CSS = b"""
+window#umbra-control { background: transparent; }
+#caja { background-color: rgba(11,19,48,0.95); border: 2px solid #2F6BFF; border-radius: 24px; }
+#caja.sin-comp { border-radius: 0; background-color: #0B1330; }
+#caja scrolledwindow, #caja viewport { background-color: transparent; background-image: none; border: none; box-shadow: none; }
+#caja scrollbar { background-color: transparent; border: none; }
+#caja undershoot, #caja overshoot { background: none; box-shadow: none; }
+#caja scrollbar slider { background-color: rgba(125,211,252,0.55); border: none; border-radius: 6px; min-width: 6px; min-height: 40px; }
+label { color: #EAF4FF; }
+.hola { font-size: 17px; font-weight: bold; }
+.tit { font-size: 14px; font-weight: bold; }
+.sec { color: #7DD3FC; font-size: 11px; font-weight: bold; }
+.sub { color: #9fb4d9; font-size: 11px; }
+.pct { color: #EAF4FF; font-size: 12px; font-weight: bold; }
+button { background-image: none; box-shadow: none; text-shadow: none; }
+button.tile { background-color: #14214d; border: 1px solid #1d2f6b; border-radius: 16px; padding: 9px 12px; color: #EAF4FF; }
+button.tile:hover { border-color: #2F6BFF; }
+button.tile.on { background-image: linear-gradient(to bottom, #3f7bff, #2253d8); border-color: #7DD3FC; }
+button.tile:disabled { opacity: 0.45; }
+button.seg { background-color: #14214d; border: 1px solid #1d2f6b; border-radius: 12px; padding: 7px 8px; color: #EAF4FF; font-size: 12px; }
+button.seg:hover { border-color: #2F6BFF; }
+button.seg.on { background-image: linear-gradient(to bottom, #3f7bff, #2253d8); border-color: #7DD3FC; color: #FFFFFF; font-weight: bold; }
+label.chip { background-color: #14214d; border: 1px solid #1d2f6b; border-radius: 12px; padding: 7px 8px; color: #7DD3FC; font-size: 12px; font-weight: bold; }
+button.plano { background: transparent; border: none; padding: 5px; border-radius: 12px; }
+button.plano:hover { background-color: #14214d; }
+scale trough { background-color: #1d2f6b; border-radius: 6px; min-height: 8px; border: none; }
+scale highlight { background-image: linear-gradient(to right, #2F6BFF, #EAF4FF); border-radius: 6px; border: none; min-height: 8px; }
+scale slider { background-color: #EAF4FF; background-image: none; border-radius: 50%; min-width: 18px; min-height: 18px; margin: -6px; border: none; box-shadow: 0 1px 4px rgba(0,0,0,0.5); }
+"""
+
+class Avatar(Gtk.DrawingArea):
+    def __init__(self, letra, tam=42):
+        super().__init__(); self.letra = letra; self.tam = tam; self.set_size_request(tam, tam); self.connect("draw", self.dibujar)
+    def foto(self):
+        """tu foto, si pusiste una en Ajustes; se vuelve a leer si cambia"""
+        try:
+            import foto as f; m = os.stat(f.FOTO).st_mtime_ns
+            if getattr(self, "_m", None) != m: self._m = m; self._pb = f.pixbuf(self.tam * 2)
+            return self._pb
+        except Exception: self._m = None; return None
+    def dibujar(self, w, cr):
+        pb = self.foto()
+        if pb is not None:
+            k = self.tam / float(pb.get_width()); cr.save(); cr.scale(k, k); Gdk.cairo_set_source_pixbuf(cr, pb, 0, 0); cr.paint(); cr.restore()
+            cr.arc(self.tam / 2.0, self.tam / 2.0, self.tam / 2.0 - 1, 0, 2 * math.pi); cr.set_source_rgba(*color3(AZUL), .9); cr.set_line_width(1.6); cr.stroke(); return
+        r = self.tam / 2.0; g = cairo.LinearGradient(0, 0, self.tam, self.tam); g.add_color_stop_rgb(0, *color3(AZUL)); g.add_color_stop_rgb(1, *color3(CELESTE))
+        cr.arc(r, r, r - 1, 0, 2 * math.pi); cr.set_source(g); cr.fill()
+        cr.set_source_rgba(*CREMA, 1); cr.select_font_face("Sans", 0, 1); cr.set_font_size(self.tam * 0.46)
+        e = cr.text_extents(self.letra); cr.move_to(r - e.width / 2 - e.x_bearing, r + e.height / 2); cr.show_text(self.letra)
+
+class Icono(Gtk.DrawingArea):
+    def __init__(self, tipo, tam=24):
+        super().__init__(); self.tipo = tipo; self.on = True; self.silencio = False; self.set_size_request(tam, tam); self.connect("draw", self.dibujar)
+    def poner(self, on=True, silencio=False): self.on = on; self.silencio = silencio; self.queue_draw()
+    def dibujar(self, w, cr):
+        s = min(w.get_allocated_width(), w.get_allocated_height()); cx = w.get_allocated_width() / 2; cy = w.get_allocated_height() / 2
+        col = CREMA if self.on else color3(APAGADO)
+        cr.set_source_rgba(*col, 1); cr.set_line_width(max(1.8, s / 11)); cr.set_line_cap(cairo.LINE_CAP_ROUND); cr.set_line_join(cairo.LINE_JOIN_ROUND)
+        u = s / 24.0; t = self.tipo
+        if t == "wifi":
+            for r in (5, 9, 13): cr.new_path(); cr.arc(cx, cy + 7 * u, r * u, -math.pi * 0.80, -math.pi * 0.20); cr.stroke()
+            cr.new_path(); cr.arc(cx, cy + 7 * u, 1.6 * u, 0, 2 * math.pi); cr.fill()
+        elif t == "bt":
+            cr.new_path(); cr.move_to(cx - 5 * u, cy - 5 * u); cr.line_to(cx + 5 * u, cy + 5 * u); cr.line_to(cx, cy + 10 * u); cr.line_to(cx, cy - 10 * u); cr.line_to(cx + 5 * u, cy - 5 * u); cr.line_to(cx - 5 * u, cy + 5 * u); cr.stroke()
+        elif t == "sol":
+            cr.new_path(); cr.arc(cx, cy, 4.5 * u, 0, 2 * math.pi); cr.fill()
+            for i in range(8):
+                a = i * math.pi / 4; cr.new_path(); cr.move_to(cx + 7.5 * u * math.cos(a), cy + 7.5 * u * math.sin(a)); cr.line_to(cx + 10.5 * u * math.cos(a), cy + 10.5 * u * math.sin(a)); cr.stroke()
+        elif t == "vol":
+            cr.new_path(); cr.move_to(cx - 9 * u, cy - 3.5 * u); cr.line_to(cx - 5 * u, cy - 3.5 * u); cr.line_to(cx + 0.5 * u, cy - 8 * u); cr.line_to(cx + 0.5 * u, cy + 8 * u); cr.line_to(cx - 5 * u, cy + 3.5 * u); cr.line_to(cx - 9 * u, cy + 3.5 * u); cr.close_path(); cr.fill()
+            if self.silencio:
+                cr.set_source_rgba(*color3(CELESTE), 1); cr.new_path(); cr.move_to(cx + 4 * u, cy - 4 * u); cr.line_to(cx + 10 * u, cy + 4 * u); cr.move_to(cx + 10 * u, cy - 4 * u); cr.line_to(cx + 4 * u, cy + 4 * u); cr.stroke()
+            else:
+                for r in (5, 9): cr.new_path(); cr.arc(cx + 0.5 * u, cy, r * u, -0.8, 0.8); cr.stroke()
+        elif t == "ajustes":
+            for i in (-1, 0, 1):
+                cr.new_path(); cr.move_to(cx - 9 * u, cy + i * 6 * u); cr.line_to(cx + 9 * u, cy + i * 6 * u); cr.stroke()
+                cr.new_path(); cr.arc(cx + (i * 4 - 1) * u, cy + i * 6 * u, 2.4 * u, 0, 2 * math.pi); cr.fill()
+        elif t == "captura":
+            for sx, sy in ((-1, -1), (1, -1), (-1, 1), (1, 1)):
+                cr.new_path(); cr.move_to(cx + sx * 4 * u, cy + sy * 9 * u); cr.line_to(cx + sx * 9 * u, cy + sy * 9 * u); cr.line_to(cx + sx * 9 * u, cy + sy * 4 * u); cr.stroke()
+            cr.new_path(); cr.arc(cx, cy, 2 * u, 0, 2 * math.pi); cr.fill()
+        elif t == "candado":
+            cr.new_path(); self.rr(cr, cx - 7 * u, cy - 1 * u, 14 * u, 10 * u, 2.5 * u); cr.fill()
+            cr.new_path(); cr.arc(cx, cy - 2 * u, 5 * u, math.pi, 2 * math.pi); cr.line_to(cx + 5 * u, cy); cr.move_to(cx - 5 * u, cy - 2 * u); cr.line_to(cx - 5 * u, cy); cr.stroke()
+        elif t == "power":
+            cr.new_path(); cr.arc(cx, cy + 1 * u, 8 * u, -math.pi * 0.30, math.pi * 1.30 - 2 * math.pi + 2 * math.pi); cr.stroke()
+            cr.new_path(); cr.move_to(cx, cy - 10 * u); cr.line_to(cx, cy); cr.stroke()
+        elif t == "luna":
+            cr.push_group(); cr.set_source_rgba(*col, 1); cr.arc(cx, cy, 9 * u, 0, 2 * math.pi); cr.fill()
+            cr.set_operator(cairo.OPERATOR_DEST_OUT); cr.arc(cx + 5 * u, cy - 4 * u, 8 * u, 0, 2 * math.pi); cr.fill(); cr.set_operator(cairo.OPERATOR_OVER)
+            cr.pop_group_to_source(); cr.paint()
+        elif t == "mando":
+            cr.new_path(); self.rr(cr, cx - 10 * u, cy - 5 * u, 20 * u, 12 * u, 5 * u); cr.stroke()
+            cr.new_path(); cr.move_to(cx - 6 * u, cy - 1 * u); cr.line_to(cx - 2 * u, cy - 1 * u); cr.move_to(cx - 4 * u, cy - 3 * u); cr.line_to(cx - 4 * u, cy + 1 * u); cr.stroke()
+            for dx, dy in ((4, -2), (7, 1)): cr.new_path(); cr.arc(cx + dx * u, cy + dy * u, 1.4 * u, 0, 2 * math.pi); cr.fill()
+        elif t == "avion":
+            cr.new_path(); cr.move_to(cx - 10 * u, cy + 1 * u); cr.line_to(cx + 2 * u, cy - 1 * u); cr.line_to(cx - 3 * u, cy - 9 * u); cr.line_to(cx - 0.5 * u, cy - 9 * u); cr.line_to(cx + 7 * u, cy - 2 * u); cr.line_to(cx + 10 * u, cy - 2 * u)
+            cr.line_to(cx + 10 * u, cy + 2 * u); cr.line_to(cx + 7 * u, cy + 2 * u); cr.line_to(cx - 0.5 * u, cy + 9 * u); cr.line_to(cx - 3 * u, cy + 9 * u); cr.line_to(cx + 2 * u, cy + 1 * u); cr.close_path(); cr.fill()
+        elif t == "nomolestar":
+            cr.new_path(); cr.arc(cx, cy, 9 * u, 0, 2 * math.pi); cr.stroke(); cr.new_path(); cr.move_to(cx - 5 * u, cy); cr.line_to(cx + 5 * u, cy); cr.stroke()
+    @staticmethod
+    def rr(cr, x, y, w, h, r):
+        cr.new_sub_path(); cr.arc(x + w - r, y + r, r, -math.pi / 2, 0); cr.arc(x + w - r, y + h - r, r, 0, math.pi / 2)
+        cr.arc(x + r, y + h - r, r, math.pi / 2, math.pi); cr.arc(x + r, y + r, r, math.pi, 3 * math.pi / 2); cr.close_path()
+
+def ctx_add(w, *clases):
+    c = w.get_style_context()
+    for k in clases: c.add_class(k)
+
+class Control(Gtk.Window):
+    def __init__(self):
+        super().__init__(type=Gtk.WindowType.TOPLEVEL)
+        self.set_name("umbra-control"); self.set_decorated(False); self.set_keep_above(True); self.set_skip_taskbar_hint(True)
+        self.set_skip_pager_hint(True); self.set_resizable(False); self.set_type_hint(Gdk.WindowTypeHint.DIALOG); self.set_app_paintable(True)
+        scr = self.get_screen(); vis = scr.get_rgba_visual(); self.comp = bool(vis and scr.is_composited())
+        if self.comp: self.set_visual(vis)
+        css = Gtk.CssProvider(); tinta(css, CSS); Gtk.StyleContext.add_provider_for_screen(scr, css, Gtk.STYLE_PROVIDER_PRIORITY_USER)
+        self.bloqueo = {}; self.armado = False; self.arrastrando = False; self.datos = {}; self.t_vol = None; self.t_bri = None; self.bri = None; self.cargando = False
+        caja = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin=18); caja.set_size_request(W - 36, -1)
+        marco = Gtk.Box(); marco.set_name("caja"); self.caja = caja
+        self.scroll = Gtk.ScrolledWindow(); self.scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC); self.scroll.set_shadow_type(Gtk.ShadowType.NONE)
+        vp = Gtk.Viewport(); vp.set_shadow_type(Gtk.ShadowType.NONE); vp.add(caja); self.scroll.add(vp)
+        marco.pack_start(self.scroll, True, True, 0)       # pantallas bajitas: el panel cabe siempre, lo que sobra se desliza
+        if not self.comp: ctx_add(marco, "sin-comp")
+        self.add(marco)
+
+        # ---- cabecera: avatar + saludo + accesos ----
+        nombre = nombre_usuario(); cab = Gtk.Box(spacing=10); cab.pack_start(Avatar(nombre[:1].upper()), False, False, 0)
+        tx = Gtk.Box(orientation=Gtk.Orientation.VERTICAL); h = Gtk.Label(label="Hola, %s" % nombre, xalign=0); ctx_add(h, "hola"); h.set_ellipsize(3); h.set_max_width_chars(14)
+        sb = Gtk.Label(label="UMBRA OS", xalign=0); ctx_add(sb, "sub"); tx.pack_start(h, False, False, 0); tx.pack_start(sb, False, False, 0); cab.pack_start(tx, True, True, 0)
+        accesos = [("ajustes", (["umbra-ajustes"] if shutil.which("umbra-ajustes") else ["xfce4-settings-manager"]), 0), ("captura", ["xfce4-screenshooter", "-r"], 400), ("candado", ["umbra-lock"], 200), ("power", ["umbra-power"], 150)]
+        for tipo, cmd, retraso in reversed(accesos):
+            if cmd[0] not in ("umbra-lock", "umbra-power") and not shutil.which(cmd[0]): continue
+            b = Gtk.Button(); b.add(Icono(tipo, 22)); ctx_add(b, "plano"); b.set_relief(Gtk.ReliefStyle.NONE)
+            b.connect("clicked", lambda _b, c=cmd, r=retraso: self.lanzar(c, r)); cab.pack_end(b, False, False, 0)
+        caja.pack_start(cab, False, False, 0)
+
+        # ---- volumen y brillo ----
+        self.fila_vol = Gtk.Box(spacing=10); self.ic_vol = Icono("vol", 24); bv = Gtk.Button(); bv.add(self.ic_vol); ctx_add(bv, "plano"); bv.set_relief(Gtk.ReliefStyle.NONE)
+        bv.connect("clicked", self.on_mute); self.fila_vol.pack_start(bv, False, False, 0)
+        self.esc_vol = self.slider(self.on_vol); self.fila_vol.pack_start(self.esc_vol, True, True, 0)
+        self.pct_vol = Gtk.Label(label="--"); ctx_add(self.pct_vol, "pct"); self.pct_vol.set_size_request(40, -1); self.fila_vol.pack_start(self.pct_vol, False, False, 0); caja.pack_start(self.fila_vol, False, False, 0)
+        self.fila_bri = Gtk.Box(spacing=10); ib = Icono("sol", 24); ib.set_margin_start(5); ib.set_margin_end(5); self.fila_bri.pack_start(ib, False, False, 0)
+        self.esc_bri = self.slider(self.on_bri); self.fila_bri.pack_start(self.esc_bri, True, True, 0)
+        self.pct_bri = Gtk.Label(label="--"); ctx_add(self.pct_bri, "pct"); self.pct_bri.set_size_request(40, -1); self.fila_bri.pack_start(self.pct_bri, False, False, 0); caja.pack_start(self.fila_bri, False, False, 0)
+
+        # ---- botones ----
+        self.t_wifi = self.tile("wifi", "Wi-Fi"); self.t_bt = self.tile("bt", "Bluetooth"); self.t_dnd = self.tile("nomolestar", "No molestar")
+        self.t_noc = self.tile("luna", "Luz nocturna"); self.t_jue = self.tile("mando", "Modo juego"); self.t_avi = self.tile("avion", "Modo avión")
+        for t, f in ((self.t_wifi, self.on_wifi), (self.t_bt, self.on_bt), (self.t_dnd, self.on_dnd), (self.t_noc, self.on_noc), (self.t_jue, self.on_juego), (self.t_avi, self.on_avion)): t[0].connect("clicked", f)
+        for a, b in ((self.t_wifi, self.t_bt), (self.t_dnd, self.t_noc), (self.t_jue, self.t_avi)):
+            fila = Gtk.Box(spacing=10, homogeneous=True); fila.pack_start(a[0], True, True, 0); fila.pack_start(b[0], True, True, 0); caja.pack_start(fila, False, False, 0)
+
+        # ---- estado y accesos que antes estaban en la barra: redes, avisos, temperatura y bateria ----
+        self.fila_chips = Gtk.Box(spacing=8, homogeneous=True)
+        self.chip_redes = Gtk.Button(label="Redes"); self.chip_avisos = Gtk.Button(label="Avisos")
+        for bt in (self.chip_redes, self.chip_avisos): ctx_add(bt, "seg"); bt.set_relief(Gtk.ReliefStyle.NONE); self.fila_chips.pack_start(bt, True, True, 0)
+        self.chip_redes.connect("clicked", lambda _b: self.lanzar(["umbra-redes"], 150)); self.chip_avisos.connect("clicked", lambda _b: self.lanzar(["umbra-avisos"], 150))
+        self.chip_temp = Gtk.Label(label=""); self.chip_bat = Gtk.Label(label="")
+        for lb in (self.chip_temp, self.chip_bat): ctx_add(lb, "chip"); lb.set_no_show_all(True); self.fila_chips.pack_start(lb, True, True, 0)
+        caja.pack_start(self.fila_chips, False, False, 0)
+
+        # ---- pantallas y rendimiento ----
+        self.bloque_pan = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        s = Gtk.Label(label="PANTALLAS", xalign=0); ctx_add(s, "sec"); self.bloque_pan.pack_start(s, False, False, 0)
+        self.seg_pan = self.segmentado([("duplicar", "Duplicar"), ("extender", "Extender"), ("solo", "Solo principal")], self.on_pantalla); self.bloque_pan.pack_start(self.seg_pan[0], False, False, 0); caja.pack_start(self.bloque_pan, False, False, 0)
+        self.bloque_per = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        s2 = Gtk.Label(label="RENDIMIENTO", xalign=0); ctx_add(s2, "sec"); self.bloque_per.pack_start(s2, False, False, 0)
+        self.seg_per = self.segmentado([("power-saver", "Ahorro"), ("balanced", "Equilibrado"), ("performance", "Máximo")], self.on_perfil); self.bloque_per.pack_start(self.seg_per[0], False, False, 0); caja.pack_start(self.bloque_per, False, False, 0)
+
+        # ---- efectos visuales (solo si esta umbra-efectos) ----
+        self.bloque_efe = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        s3 = Gtk.Label(label="EFECTOS VISUALES", xalign=0); ctx_add(s3, "sec"); self.bloque_efe.pack_start(s3, False, False, 0)
+        self.seg_efe = self.segmentado([("auto", "Auto"), ("ligero", "Ligero"), ("alto", "Alto"), ("apagado", "Apagado")], self.on_efectos); self.bloque_efe.pack_start(self.seg_efe[0], False, False, 0); caja.pack_start(self.bloque_efe, False, False, 0)
+
+        # ---- pastilla de arriba (hora + musica), solo si esta umbra-pastillas ----
+        self.bloque_pas = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        s4 = Gtk.Label(label="PASTILLA DE ARRIBA", xalign=0); ctx_add(s4, "sec"); self.bloque_pas.pack_start(s4, False, False, 0)
+        self.btn_pas = Gtk.Button(label="Hora y música"); ctx_add(self.btn_pas, "seg"); self.btn_pas.set_relief(Gtk.ReliefStyle.NONE); self.btn_pas.connect("clicked", lambda _b: self.on_pastilla())
+        self.bloque_pas.pack_start(self.btn_pas, False, False, 0)
+        fila_pd = Gtk.Box(spacing=12, homogeneous=True); caja.pack_start(fila_pd, False, False, 0); fila_pd.pack_start(self.bloque_pas, True, True, 0)
+
+        # ---- dock de abajo, solo si esta umbra-dock-ctl ----
+        self.bloque_dock = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        s5 = Gtk.Label(label="DOCK DE APPS", xalign=0); ctx_add(s5, "sec"); self.bloque_dock.pack_start(s5, False, False, 0)
+        self.btn_dock = Gtk.Button(label="Barra de apps"); ctx_add(self.btn_dock, "seg"); self.btn_dock.set_relief(Gtk.ReliefStyle.NONE); self.btn_dock.connect("clicked", lambda _b: self.on_dock())
+        self.bloque_dock.pack_start(self.btn_dock, False, False, 0); fila_pd.pack_start(self.bloque_dock, True, True, 0)
+
+        # ---- menu de apps: donde aparece (centro / esquina / derecha / pantalla completa) ----
+        self.bloque_menu = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        s6 = Gtk.Label(label="MENÚ DE APPS", xalign=0); ctx_add(s6, "sec"); self.bloque_menu.pack_start(s6, False, False, 0)
+        self.seg_menu = self.segmentado([("esquina", "Izquierda"), ("centro", "Centro"), ("derecha", "Derecha"), ("pantalla", "Completa")], self.on_menu)
+        self.bloque_menu.pack_start(self.seg_menu[0], False, False, 0); caja.pack_start(self.bloque_menu, False, False, 0)
+
+        self.connect("key-press-event", lambda w, e: (self.ocultar() if e.keyval == Gdk.KEY_Escape else None) or False)
+        self.connect("focus-out-event", self.on_focus_out); self.connect("delete-event", lambda *_: (self.ocultar(), True)[1])
+        marco.show_all(); self.bloque_pan.hide(); self.bloque_per.hide()
+        if not self.tiene("umbra-redes"): self.chip_redes.hide(); self.chip_redes.set_no_show_all(True)
+        if not self.tiene("umbra-avisos"): self.chip_avisos.hide(); self.chip_avisos.set_no_show_all(True)
+        if self.tiene("umbra-pastillas"): self.bloque_pas.show(); self.marcar_pastilla()
+        else: self.bloque_pas.hide()
+        if self.tiene("umbra-dock-ctl"): self.bloque_dock.show(); self.marcar_dock()
+        else: self.bloque_dock.hide()
+        if self.tiene("umbra-menu-modo"): self.bloque_menu.show(); self.marcar(self.seg_menu[1], self.modo_menu())
+        else: self.bloque_menu.hide()
+        if self.tiene("umbra-efectos"): self.bloque_efe.show(); self.marcar(self.seg_efe[1], self.modo_efectos())
+        else: self.bloque_efe.hide()
+        self.refrescar()                                   # deja el estado listo antes del primer clic
+
+    # ---------- piezas ----------
+    def tile(self, tipo, titulo):
+        b = Gtk.Button(); ctx_add(b, "tile"); b.set_relief(Gtk.ReliefStyle.NONE)
+        h = Gtk.Box(spacing=10); ic = Icono(tipo, 26); h.pack_start(ic, False, False, 0)
+        v = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1); a = Gtk.Label(label=titulo, xalign=0); ctx_add(a, "tit")
+        sb = Gtk.Label(label="", xalign=0); ctx_add(sb, "sub"); sb.set_ellipsize(3); sb.set_max_width_chars(14)
+        v.pack_start(a, False, False, 0); v.pack_start(sb, False, False, 0); h.pack_start(v, True, True, 0); b.add(h)
+        return b, ic, sb
+
+    def slider(self, cb):
+        e = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1); e.set_draw_value(False); e.set_hexpand(True); e.set_size_request(-1, 28)
+        e.connect("value-changed", cb); e.connect("button-press-event", lambda *_: setattr(self, "arrastrando", True) or False)
+        e.connect("button-release-event", lambda *_: (setattr(self, "arrastrando", False), False)[1]); return e
+
+    def segmentado(self, opciones, cb):
+        caja = Gtk.Box(spacing=6, homogeneous=True); botones = {}
+        for clave, texto in opciones:
+            b = Gtk.Button(label=texto); ctx_add(b, "seg"); b.set_relief(Gtk.ReliefStyle.NONE); b.connect("clicked", lambda _b, k=clave: cb(k)); caja.pack_start(b, True, True, 0); botones[clave] = b
+        return caja, botones
+
+    def marcar(self, botones, activo, disponibles=None):
+        for k, b in botones.items():
+            c = b.get_style_context(); (c.add_class if k == activo else c.remove_class)("on")
+            if disponibles is not None: b.set_visible(k in disponibles)
+
+    @staticmethod
+    def tiene(cmd): return any(os.access(os.path.join(p, cmd), os.X_OK) for p in os.environ.get("PATH", "").split(":"))
+
+    # ---------- estado (se consulta en paralelo, sin congelar la ventana) ----------
+    def refrescar(self):
+        if self.cargando: return
+        self.cargando = True
+        def tarea():
+            d = {}; hilos = []
+            def poner(k, f, defecto):
+                def w():
+                    try: d[k] = f()
+                    except Exception: d[k] = defecto
+                t = threading.Thread(target=w, daemon=True); t.start(); hilos.append(t)
+            vtxt = {}
+            def xv(): vtxt["v"] = run(["xrandr", "--verbose"], timeout=4); return vtxt["v"]
+            hv = threading.Thread(target=lambda: xv(), daemon=True); hv.start()
+            poner("wifi", estado_wifi, (False, False, None)); poner("bt", estado_bluetooth, (False, False)); poner("avion", estado_avion, (False, False))
+            poner("temp", temp_cpu, None); poner("bat", bateria, None)
+            poner("dnd", estado_dnd, False); poner("vol", leer_volumen, (None, False)); poner("pan", pantallas, (None, None, None))
+            poner("per", lambda: perfiles() if self.tiene("powerprofilesctl") else ([], ""), ([], ""))
+            for t in hilos: t.join()
+            hv.join(); v = vtxt.get("v", "")
+            d["bri"] = leer_brillo(v) if v or backlight() else None; d["noc"] = info_pantalla(v)[2]; d["outs"] = info_pantalla(v)[0]
+            GLib.idle_add(self.aplicar, d)
+        def seguro():
+            try: tarea()
+            except Exception:
+                import traceback; sys.stderr.write("refrescar: " + traceback.format_exc() + "\n"); self.cargando = False
+        threading.Thread(target=seguro, daemon=True).start()
+
+    def ciclo(self):
+        if not self.get_visible(): return False
+        if not self.arrastrando: self.refrescar()
+        return True
+
+    def pintar_tile(self, t, hay, on, sub_on, sub_off="Apagado", sub_no="No disponible"):
+        b, ic, sb = t; b.set_sensitive(hay); c = b.get_style_context(); (c.add_class if (hay and on) else c.remove_class)("on")
+        ic.poner(hay and on); sb.set_text(sub_on if (hay and on) else (sub_off if hay else sub_no))
+
+    def pintar_chips(self, temp, bat):
+        if temp is None: self.chip_temp.hide()
+        else:
+            self.chip_temp.set_text("CPU %d\u00b0" % temp); self.chip_temp.show()
+            self.chip_temp.set_tooltip_text("Temperatura del procesador: %d \u00b0C" % temp)
+        if bat is None: self.chip_bat.hide()
+        else:
+            self.chip_bat.set_text("Bat %d%%%s" % (bat[0], "+" if bat[1] else "")); self.chip_bat.show()
+            self.chip_bat.set_tooltip_text("Bateria %d%%%s" % (bat[0], " (cargando)" if bat[1] else ""))
+
+    def bloq(self, k): return time.time() < self.bloqueo.get(k, 0)
+    def bloquear(self, k, seg=3.0): self.bloqueo[k] = time.time() + seg
+
+    def aplicar(self, d):
+        self.cargando = False
+        for k in d:
+            if not self.bloq(k) and not (k == "per" and self.bloq("jue")): self.datos[k] = d[k]
+        d = self.datos
+        self.pintar_chips(d.get("temp"), d.get("bat"))
+        if not self.bloq("wifi"):
+            hay, enc, ssid = d["wifi"]; self.pintar_tile(self.t_wifi, hay, enc, ssid or "Elegir red")
+        if not self.bloq("bt"):
+            hay, enc = d["bt"]; self.pintar_tile(self.t_bt, hay, enc, "Encendido")
+        if not self.bloq("avion"):
+            hay, av = d["avion"]; self.pintar_tile(self.t_avi, hay, av, "Activado", "Desactivado")
+        if not self.bloq("dnd"): self.pintar_tile(self.t_dnd, True, d["dnd"], "Activado", "Desactivado")
+        if not self.bloq("noc"): self.pintar_tile(self.t_noc, bool(d["outs"]), d["noc"] is not None and d["noc"] < 0.95, "Activada", "Desactivada")
+        lista, actual = d["per"]
+        if not self.bloq("per") and not self.bloq("jue"):
+            self.pintar_tile(self.t_jue, self.tiene("umbra-juego"), self.juego_on(), "Activado", "Desactivado")
+            if lista: self.bloque_per.show(); self.marcar(self.seg_per[1], actual, set(lista))
+            else: self.bloque_per.hide()
+        v, mute = d["vol"]
+        if v is not None and not self.arrastrando and not self.bloq("vol"):
+            self.ic_vol.poner(True, mute or v == 0); self.esc_vol.handler_block_by_func(self.on_vol); self.esc_vol.set_value(v); self.esc_vol.handler_unblock_by_func(self.on_vol); self.pct_vol.set_text("0%" if mute else "%d%%" % v)
+        if d["bri"]:
+            self.fila_bri.show()
+            if not self.arrastrando and not self.bloq("bri"):
+                self.bri = d["bri"]; minimo = 5 if self.bri["tipo"] == "hw" else 30; self.esc_bri.set_range(minimo, 100); pct = max(minimo, self.bri["pct"])
+                self.esc_bri.handler_block_by_func(self.on_bri); self.esc_bri.set_value(pct); self.esc_bri.handler_unblock_by_func(self.on_bri); self.pct_bri.set_text("%d%%" % pct)
+        else: self.fila_bri.hide()
+        prin, sec, modo = d["pan"]
+        if prin: self.bloque_pan.show(); self.marcar(self.seg_pan[1], modo)
+        else: self.bloque_pan.hide()
+        if self.get_visible(): self.mover()
+        return False
+
+    # ---------- acciones ----------
+    def luego(self, ms=700): GLib.timeout_add(ms, lambda: (self.refrescar(), False)[1])
+    def lanzar(self, cmd, retraso=0):
+        self.ocultar()
+        GLib.timeout_add(max(1, retraso), lambda: (subprocess.Popen(cmd, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL), False)[1])
+    def sin_salida(self, args): subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    def on_wifi(self, *_):
+        # 1.0.1: tocar Wi-Fi abre la lista de redes (si estaba apagado, lo enciende). Se apaga con el interruptor de esa ventana.
+        hay, enc, _s = self.datos.get("wifi", (False, False, None)); redes = self.tiene("umbra-redes"); n = True if redes else not enc
+        if n != enc:
+            self.datos["wifi"] = (hay, n, None); self.bloquear("wifi"); self.pintar_tile(self.t_wifi, hay, n, "Encendiendo...")
+            self.sin_salida(["nmcli", "radio", "wifi", "on" if n else "off"]); self.luego(3200)
+        if redes: self.lanzar(["umbra-redes"], 900 if n != enc else 150)
+    def on_bt(self, *_):
+        hay, enc = self.datos.get("bt", (False, False)); n = not enc
+        self.datos["bt"] = (hay, n); self.bloquear("bt"); self.pintar_tile(self.t_bt, hay, n, "Encendido")
+        self.sin_salida(["rfkill", "unblock" if n else "block", "bluetooth"]); self.luego(3200)
+    def on_avion(self, *_):
+        hay, av = self.datos.get("avion", (False, False)); n = not av
+        self.datos["avion"] = (hay, n); self.bloquear("avion"); self.pintar_tile(self.t_avi, hay, n, "Activado", "Desactivado")
+        self.sin_salida(["rfkill", "block" if n else "unblock", "all"]); self.luego(3200)
+    def poner_dnd(self, on):
+        self.sin_salida(["xfconf-query", "-c", "xfce4-notifyd", "-p", "/do-not-disturb", "-n", "-t", "bool", "-s", "true" if on else "false"])
+    def on_dnd(self, *_):
+        n = not self.datos.get("dnd", False); self.datos["dnd"] = n; self.bloquear("dnd"); self.pintar_tile(self.t_dnd, True, n, "Activado", "Desactivado")
+        self.poner_dnd(n); self.luego(3200)
+    def on_noc(self, *_):
+        noc = self.datos.get("noc"); activa = noc is not None and noc < 0.95; n = not activa; g = NOCTURNA if n else "1.0:1.0:1.0"
+        self.datos["noc"] = 0.62 if n else 1.0; self.bloquear("noc", 4); self.pintar_tile(self.t_noc, True, n, "Activada", "Desactivada")
+        args = ["xrandr"]
+        for o in self.datos.get("outs", []): args += ["--output", o, "--gamma", g]
+        if len(args) > 1: self.sin_salida(args)
+        self.luego(4200)
+    @staticmethod
+    def juego_on(): return os.path.exists(os.path.expanduser("~/.config/umbra/juego-activo"))
+    def on_juego(self, *_):
+        if not self.tiene("umbra-juego"): return
+        lista, actual = self.datos.get("per", ([], ""))
+        enc = not self.juego_on()                    # lo que va a pasar ahora
+        if "performance" in lista:                   # perfil de energia solo si el sistema lo ofrece
+            if enc:
+                try: open(PREVF, "w").write(actual if actual and actual != "performance" else "balanced")
+                except Exception: pass
+                nuevo = "performance"
+            else:
+                try: previo = open(PREVF).read().strip() or "balanced"
+                except Exception: previo = "balanced"
+                nuevo = previo if previo in lista else "balanced"
+            self.datos["per"] = (lista, nuevo); self.bloquear("per"); self.marcar(self.seg_per[1], nuevo)
+            self.sin_salida(["powerprofilesctl", "set", nuevo])
+        self.poner_dnd(enc); self.datos["dnd"] = enc; self.pintar_tile(self.t_dnd, True, enc, "Activado", "Desactivado"); self.bloquear("dnd")
+        self.bloquear("jue"); self.pintar_tile(self.t_jue, True, enc, "Activado", "Desactivado")
+        self.sin_salida(["umbra-juego", "on" if enc else "off"])      # compositor, efectos, pastilla y dock
+        self.luego(3200)
+    def on_mute(self, *_):
+        v, mute = self.datos.get("vol", (None, False))
+        if v is None: return
+        n = not mute; self.datos["vol"] = (v, n); self.bloquear("vol", 2.5); self.ic_vol.poner(True, n or v == 0); self.pct_vol.set_text("0%" if n else "%d%%" % v)
+        self.sin_salida(["pactl", "set-sink-mute", "@DEFAULT_SINK@", "1" if n else "0"]); self.luego(2700)
+    def on_vol(self, esc):
+        v = int(esc.get_value()); self.pct_vol.set_text("%d%%" % v); self.ic_vol.poner(True, v == 0); self.bloquear("vol", 2.5)
+        self.datos["vol"] = (v, False if v else self.datos.get("vol", (0, False))[1])
+        if self.t_vol: GLib.source_remove(self.t_vol)
+        self.t_vol = GLib.timeout_add(60, lambda: (self.sin_salida(["pactl", "set-sink-volume", "@DEFAULT_SINK@", "%d%%" % v]), setattr(self, "t_vol", None), False)[2])
+    def on_bri(self, esc):
+        pct = int(esc.get_value()); self.pct_bri.set_text("%d%%" % pct); self.bloquear("bri", 2.5)
+        if self.t_bri: GLib.source_remove(self.t_bri)
+        def aplicar():
+            self.t_bri = None; b = self.bri
+            if not b: return False
+            if b["tipo"] == "hw":
+                val = max(1, round(b["max"] * max(5, pct) / 100))
+                self.sin_salida(["busctl", "call", "org.freedesktop.login1", "/org/freedesktop/login1/session/auto", "org.freedesktop.login1.Session", "SetBrightness", "ssu", "backlight", b["nombre"], str(val)])
+            else:
+                args = ["xrandr"]
+                for o in b["outs"]: args += ["--output", o, "--brightness", "%.2f" % (max(30, pct) / 100.0)]
+                self.sin_salida(args)
+            return False
+        self.t_bri = GLib.timeout_add(80, aplicar)
+    def on_pantalla(self, accion):
+        prin, sec, _m = self.datos.get("pan", (None, None, None))
+        if not prin: return
+        def tarea():
+            for c in comandos_pantalla(accion, prin, sec): run(c, timeout=8)
+            GLib.idle_add(self.refrescar)
+        threading.Thread(target=tarea, daemon=True).start()
+    @staticmethod
+    def modo_efectos():
+        try:
+            m = open(os.path.expanduser("~/.config/umbra/efectos")).read().strip()
+            return m if m in ("auto", "ligero", "alto", "apagado") else "auto"
+        except Exception: return "auto"
+    @staticmethod
+    def pastilla_on():
+        try: return open(os.path.expanduser("~/.config/umbra/pastilla")).read().strip() == "1"
+        except Exception: return False
+    def marcar_pastilla(self, on=None):
+        on = self.pastilla_on() if on is None else on
+        c = self.btn_pas.get_style_context(); (c.add_class if on else c.remove_class)("on")
+    def on_pastilla(self):
+        self.marcar_pastilla(not self.pastilla_on()); self.sin_salida(["umbra-pastillas", "toggle"])
+    @staticmethod
+    def dock_on():
+        try: return open(os.path.expanduser("~/.config/umbra/dock")).read().strip() == "1"
+        except Exception: return False
+    def marcar_dock(self, on=None):
+        on = self.dock_on() if on is None else on
+        c = self.btn_dock.get_style_context(); (c.add_class if on else c.remove_class)("on")
+    def on_dock(self):
+        self.marcar_dock(not self.dock_on()); self.sin_salida(["umbra-dock-ctl", "toggle"])
+    @staticmethod
+    def modo_menu():
+        try: m = open(os.path.expanduser("~/.config/umbra/menu-modo")).read().strip()
+        except Exception: m = ""
+        return m if m in ("centro", "esquina", "derecha", "pantalla") else "centro"
+    def on_menu(self, clave):
+        self.marcar(self.seg_menu[1], clave); self.sin_salida(["umbra-menu-modo", clave])
+    def on_efectos(self, clave):
+        self.marcar(self.seg_efe[1], clave); self.sin_salida(["umbra-efectos", clave])
+    def on_perfil(self, clave):
+        lista, _a = self.datos.get("per", ([], "")); self.datos["per"] = (lista, clave); self.bloquear("per"); self.marcar(self.seg_per[1], clave)
+        self.sin_salida(["powerprofilesctl", "set", clave]); self.luego(3200)
+
+    # ---------- ventana: queda oculta y cargada; el clic solo la muestra ----------
+    def mover(self):
+        try:
+            d = Gdk.Display.get_default(); m = d.get_primary_monitor() or d.get_monitor(0)
+            wa = m.get_workarea() if m else None
+        except Exception: wa = None
+        if wa is None:
+            scr = self.get_screen(); wa = Gdk.Rectangle(); wa.x, wa.y, wa.width, wa.height = 0, 0, scr.get_width(), scr.get_height()
+        try:
+            _, n = self.caja.get_preferred_height(); h = max(160, min(n, wa.height - 20))
+            if self.scroll.get_min_content_height() != h or self.scroll.get_max_content_height() != h:
+                self.scroll.set_max_content_height(-1); self.scroll.set_min_content_height(h); self.scroll.set_max_content_height(h)
+        except Exception: pass
+        _, nat = self.get_preferred_size(); self.resize(W, 1)
+        self.move(wa.x + wa.width - max(W, nat.width) - 12, max(wa.y + 4, wa.y + wa.height - nat.height - 10))
+    def armar(self): self.armado = True; return False
+    def on_focus_out(self, *_):
+        if self.armado and not self.arrastrando: GLib.timeout_add(120, lambda: (self.ocultar() if not self.is_active() else None, False)[1])
+        return False
+    def mostrar(self):
+        self.armado = False; self.mover(); self.show()
+        try: self.scroll.get_vadjustment().set_value(0)  # siempre abre desde arriba
+        except Exception: pass
+        try:
+            from gi.repository import GdkX11
+            self.present_with_time(GdkX11.x11_get_server_time(self.get_window()))
+        except Exception: self.present()
+        GLib.timeout_add(500, self.armar); GLib.timeout_add(2500, self.ciclo); self.refrescar()
+    def ocultar(self):
+        if not self.get_visible(): return
+        try: open(CLOSEDF, "w").write(str(time.time()))
+        except Exception: pass
+        self.hide()
+    def alternar(self):
+        try:
+            if self.get_visible(): self.ocultar()
+            elif not recien_cerrado(): self.mostrar()
+        except Exception:
+            import traceback; sys.stderr.write("alternar: " + traceback.format_exc() + "\n")
+            try: self.hide(); self.show(); self.present()
+            except Exception: pass
+        return False
+
+def demonio_vivo():
+    try:
+        pid = int(open(PIDF).read().strip()); os.kill(pid, 0)
+        return pid if b"umbra-control" in open("/proc/%d/cmdline" % pid, "rb").read() else None
+    except Exception: return None
+
+def recien_cerrado():
+    try: return time.time() - float(open(CLOSEDF).read()) < 0.45
+    except Exception: return False
+
+def lanzar_demonio():
+    subprocess.Popen([os.path.abspath(sys.argv[0]), "--daemon", "--show"], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+def main():
+    daemon = "--daemon" in sys.argv; pid = demonio_vivo()
+    if pid and pid != os.getpid():
+        if daemon: return
+        t0 = time.time(); os.kill(pid, signal.SIGUSR1)
+        for _ in range(15):                       # espera hasta 1.5 s a que el demonio confirme
+            time.sleep(0.1)
+            try:
+                if os.path.getmtime(ACKF) >= t0 - 0.01: return
+            except Exception: pass
+        try: os.kill(pid, signal.SIGKILL)         # no responde: se reinicia solo
+        except Exception: pass
+        try: os.remove(PIDF)
+        except Exception: pass
+        time.sleep(0.2); lanzar_demonio(); return
+    if not daemon: lanzar_demonio(); return
+    try:
+        os.makedirs(os.path.dirname(LOGF), exist_ok=True)
+        if os.path.exists(LOGF) and os.path.getsize(LOGF) > 200000: os.remove(LOGF)
+        sys.stderr = open(LOGF, "a", buffering=1)
+    except Exception: pass
+    open(PIDF, "w").write(str(os.getpid()))
+    c = Control()
+    def senal():
+        try: open(ACKF, "w").write(str(time.time()))
+        except Exception: pass
+        GLib.idle_add(c.alternar); return True
+    hbf = os.path.join(RUN, "umbra-control.hb")
+    def latido():
+        try: open(hbf, "w").write("1")
+        except Exception: pass
+        return True
+    latido(); GLib.timeout_add_seconds(2, latido)
+    _ah = {"t": time.time()}
+    def _ahorro():
+        # UMBRA modo ahorro: si esta activado y la ventana lleva 25 s oculta, se cierra para liberar memoria (se vuelve a abrir al tocarla)
+        try: on = open(os.path.expanduser("~/.config/umbra/ahorro")).read().strip() == "1"
+        except Exception: on = False
+        if c.get_visible() or not on: _ah["t"] = time.time()
+        elif time.time() - _ah["t"] > 25: Gtk.main_quit(); return False
+        return True
+    GLib.timeout_add_seconds(5, _ahorro)
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, senal)
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, lambda: (Gtk.main_quit(), False)[1])
+    if "--show" in sys.argv: GLib.timeout_add(900, c.alternar)
+    try: Gtk.main()
+    finally:
+        try: os.remove(PIDF)
+        except Exception: pass
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+# Regalo de UMBRA: despues de actualizar aparece una caja; al abrirla sale luz dorada, la manta y la lista de novedades.
+#   umbra-regalo            lo abre siempre          umbra-regalo --inicio   solo si el usuario no lo ha abierto
+import os, sys, math, time, random, datetime, subprocess
+VER = "1.2"; CONF = os.path.expanduser("~/.config/umbra"); ABIERTO = os.path.join(CONF, "regalo-" + VER); VECES = os.path.join(CONF, "regalo-%s-veces" % VER)
+def leer(f):
+    try: return open(f).read().strip()
+    except Exception: return ""
+def escribir(f, t):
+    try: os.makedirs(CONF, exist_ok=True); open(f, "w").write(str(t) + "\n")
+    except Exception: pass
+if "--inicio" in sys.argv:
+    try: vivo = "boot=live" in open("/proc/cmdline").read()
+    except Exception: vivo = False
+    n = int(leer(VECES) or 0) if (leer(VECES) or "0").isdigit() else 0
+    if vivo or os.path.exists(ABIERTO) or n >= 3: sys.exit(0)          # si no lo abre, se le ofrece 3 veces y ya
+    escribir(VECES, n + 1); time.sleep(7)
+import gi
+gi.require_version("Gtk", "3.0"); gi.require_version("PangoCairo", "1.0")
+from gi.repository import Gtk, Gdk, GLib, GdkPixbuf, Pango, PangoCairo
+import cairo
+LOGO = "/usr/share/umbra/umbra-logo-celeste.png"
+NUEVO = [("Tu dock, a tu gusto", "Abajo, a la izquierda o a la derecha, y a tu tamaño."),
+         ("Tu foto y tu reloj", "En el bloqueo, y tu foto también al iniciar sesión."),
+         ("Comparte tu tema", "Pasa un código corto y queda igual en otra PC."),
+         ("Color en todo el sistema", "Carpetas, bloqueo e inicio de sesión siguen tu tema."),
+         ("Salud y seguridad", "Revisa tu equipo y repara actualizaciones a medias."),
+         ("Nuevo menú de apagar", "Cinco cristales, con el color de tu tema.")]
+if not any(os.path.exists(os.path.join(CONF, "regalo-1.1" + x)) for x in ("", "-veces")):      # viene directo de la 1.0: tampoco conoce la manta
+    NUEVO[5] = ("Nuevo logo: la manta de cristal", "También al encender, y con temas de un clic.")
+ORO = (1.0, 0.78, 0.38); ORO2 = (1.0, 0.91, 0.70); ORO3 = (0.86, 0.55, 0.16); W, H = 1000.0, 720.0; CX, CY = 500.0, 420.0
+def lim(v): return 0.0 if v < 0 else 1.0 if v > 1 else v
+def suave(v): v = lim(v); return v * v * (3 - 2 * v)
+def rebote(v): v = lim(v); c = 1.70158; return 1 + (c + 1) * (v - 1) ** 3 + c * (v - 1) ** 2
+def poli(cr, pts, c, a=1.0):
+    cr.move_to(*pts[0]); [cr.line_to(*p) for p in pts[1:]]; cr.close_path(); cr.set_source_rgba(c[0], c[1], c[2], a); cr.fill()
+def navidad(): h = datetime.date.today(); return (h.month == 12 and h.day >= 15) or (h.month == 1 and h.day <= 6)
+
+class Regalo(Gtk.Window):
+    def __init__(self):
+        super().__init__(type=Gtk.WindowType.POPUP); self.set_decorated(False)      # como el menu de apagar: queda encima del dock. Sin capturar el teclado, para no estorbar al bloqueo de pantalla
+        self.t0 = time.monotonic(); self.ta = None; self.fin = False; r = random.Random(5)
+        self.nieve = [(r.uniform(0, W), r.uniform(0, H), r.uniform(1.0, 2.8), r.uniform(14, 34), r.uniform(0, 6.3)) for _ in range(46)]
+        self.chispas = [(r.uniform(-2.75, -0.39), r.uniform(150, 520), r.uniform(1.5, 5.0), r.uniform(0, .5), r.uniform(0, 6.3)) for _ in range(70)]
+        try: self.logo = GdkPixbuf.Pixbuf.new_from_file_at_size(LOGO, 420, 420)
+        except Exception: self.logo = None
+        self.a = Gtk.DrawingArea(); self.a.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.POINTER_MOTION_MASK); self.add(self.a)
+        self.a.connect("draw", self.dibujar); self.a.connect("button-press-event", self.clic); self.a.connect("motion-notify-event", self.mover); self.connect("key-press-event", self.tecla); self.connect("destroy", Gtk.main_quit)
+        self.botones = []; self.sobre = None; self.acomodar(); self.get_screen().connect("size-changed", lambda *_: self.acomodar()); self.show_all(); self.arriba(); GLib.timeout_add(1200, self.arriba); self.reloj()
+    def acomodar(self):
+        d = self.get_display(); m = d.get_primary_monitor() or d.get_monitor(0); g = m.get_geometry(); self.move(g.x, g.y); self.resize(g.width, g.height); self.set_size_request(g.width, g.height)
+    def arriba(self):
+        if self.get_window(): self.get_window().raise_()
+        return False
+    # ---- tiempo
+    def reloj(self): GLib.timeout_add(33, self.tic)
+    def tic(self):
+        if self.ta is not None and time.monotonic() - self.ta > 9: self.fin = True; self.a.queue_draw(); return False      # terminado: ya no gasta procesador
+        self.a.queue_draw(); return True
+    def abrir(self):
+        if self.ta is None: self.ta = time.monotonic(); escribir(ABIERTO, time.strftime("%Y-%m-%d %H:%M"))
+    # ---- raton y teclado
+    def punto(self, e): return (e.x - self.ox) / self.k, (e.y - self.oy) / self.k
+    def en(self, x, y):
+        for n, (bx, by, bw, bh) in self.botones:
+            if bx <= x <= bx + bw and by <= y <= by + bh: return n
+        return None
+    def mover(self, w, e):
+        s = self.en(*self.punto(e)); x, y = self.punto(e)
+        if self.ta is None and not s and abs(x - CX) < 160 and abs(y - CY) < 170: s = "caja"
+        if s != self.sobre: self.sobre = s; self.get_window().set_cursor(Gdk.Cursor.new_from_name(self.get_display(), "pointer") if s else None); self.a.queue_draw()
+    def clic(self, w, e):
+        n = self.en(*self.punto(e))
+        if n == "despues" or n == "listo": self.destroy()
+        elif n == "temas":
+            try: subprocess.Popen(["umbra-ajustes", "aspecto"], start_new_session=True)
+            except Exception: pass
+            self.destroy()
+        elif self.ta is None: self.abrir()
+    def tecla(self, w, e):
+        if e.keyval == Gdk.KEY_Escape: self.destroy()
+        elif e.keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter, Gdk.KEY_space):
+            if self.ta is None: self.abrir()
+            elif time.monotonic() - self.ta > 4: self.destroy()
+    # ---- dibujo
+    def texto(self, cr, t, x, y, tam, c=(1, 1, 1), a=1.0, peso=400, centro=True, ancho=None):
+        l = PangoCairo.create_layout(cr); f = Pango.FontDescription("Montserrat, Inter, Sans"); f.set_absolute_size(tam * Pango.SCALE); f.set_weight(peso); l.set_font_description(f); l.set_text(t, -1)
+        if ancho: l.set_width(int(ancho * Pango.SCALE)); l.set_ellipsize(Pango.EllipsizeMode.END)
+        w, h = l.get_pixel_size(); cr.move_to(x - w / 2 if centro else x, y); cr.set_source_rgba(c[0], c[1], c[2], a); PangoCairo.show_layout(cr, l); return w, h
+    def luz(self, cr, x, y, r, c, a):
+        if a <= 0 or r <= 0: return
+        g = cairo.RadialGradient(x, y, 0, x, y, r); g.add_color_stop_rgba(0, c[0], c[1], c[2], a); g.add_color_stop_rgba(.35, c[0], c[1], c[2], a * .42); g.add_color_stop_rgba(1, c[0], c[1], c[2], 0); cr.set_source(g); cr.arc(x, y, r, 0, 6.2832); cr.fill()
+    def rayos(self, cr, x, y, r, ang, a, n=14):
+        if a <= 0: return
+        g = cairo.RadialGradient(x, y, r * .08, x, y, r); g.add_color_stop_rgba(0, 1, .86, .52, a); g.add_color_stop_rgba(1, 1, .74, .30, 0); cr.set_source(g)
+        for i in range(n):
+            b = ang + i * 6.2832 / n; q = .085 if i % 2 else .14; cr.move_to(x, y); cr.line_to(x + r * math.cos(b - q), y + r * math.sin(b - q)); cr.line_to(x + r * math.cos(b + q), y + r * math.sin(b + q)); cr.close_path()
+        cr.fill()
+    def caja(self, cr, t, op):
+        """caja de cristal azul con lazo dorado. t = segundos desde el clic (None = cerrada); op = opacidad"""
+        x0, x1, y0, y1 = -125, 125, -70, 120
+        caras = [((x0, y0), (0, y0), (x0 + 60, 20), .50), ((x0, y0), (x0 + 60, 20), (x0, y1), .34), ((x0 + 60, 20), (0, y0), (0, y1), .42), ((x0, y1), (x0 + 60, 20), (0, y1), .24),
+                 ((0, y0), (x1, y0), (x1 - 55, 40), .30), ((0, y0), (x1 - 55, 40), (0, y1), .20), ((x1, y0), (x1, y1), (x1 - 55, 40), .14), ((0, y1), (x1 - 55, 40), (x1, y1), .10)]
+        az = lambda v: (.09 + v * .30, .12 + v * .72, .52 + v * .96)
+        for a, b, c, v in caras: poli(cr, (a, b, c), az(v), op)
+        poli(cr, ((-19, y0), (0, y0), (0, y1), (-19, y1)), ORO2, op); poli(cr, ((0, y0), (19, y0), (19, y1), (0, y1)), ORO, op)
+        # tapa
+        cr.save()
+        if t is not None: v = lim((t - .45) / .9); s = 1 - (1 - v) ** 2; cr.translate(150 * s, -330 * s + 210 * v * v); cr.rotate(1.5 * s); op *= 1 - suave((v - .45) / .55)
+        ty0, ty1 = -118, -66
+        for a, b, c, v in [((-142, ty0), (0, ty0), (-90, ty1), .72), ((-142, ty0), (-90, ty1), (-142, ty1), .52), ((0, ty0), (0, ty1), (-90, ty1), .58), ((0, ty0), (142, ty0), (80, ty1), .44), ((0, ty0), (80, ty1), (0, ty1), .32), ((142, ty0), (142, ty1), (80, ty1), .24)]: poli(cr, (a, b, c), az(v), op)
+        poli(cr, ((-21, ty0), (0, ty0), (0, ty1), (-21, ty1)), (1, .95, .80), op); poli(cr, ((0, ty0), (21, ty0), (21, ty1), (0, ty1)), ORO, op)
+        # lazo
+        for s in (-1, 1):
+            z = 0 if s < 0 else .14
+            poli(cr, ((0, ty0), (s * 84, ty0 - 58), (s * 96, ty0 - 8)), [q - z for q in ORO], op); poli(cr, ((0, ty0), (s * 84, ty0 - 58), (s * 34, ty0 - 50)), [max(0, q - z) for q in ORO2], op); poli(cr, ((0, ty0), (s * 96, ty0 - 8), (s * 50, ty0 + 2)), [q - z * .6 for q in ORO3], op)
+        poli(cr, ((0, ty0 - 24), (18, ty0 - 6), (0, ty0 + 12), (-18, ty0 - 6)), (1, .97, .86), op); poli(cr, ((0, ty0 - 24), (18, ty0 - 6), (0, ty0 + 12)), ORO, op)
+        cr.restore()
+    def boton(self, cr, n, t, x, y, w, h, a, principal):
+        r = h / 2; cr.new_sub_path(); cr.arc(x + w - r, y + r, r, -1.5708, 1.5708); cr.arc(x + r, y + r, r, 1.5708, 4.7124); cr.close_path(); en = self.sobre == n
+        if principal: g = cairo.LinearGradient(x, y, x, y + h); g.add_color_stop_rgba(0, 1, .90 if en else .84, .60 if en else .50, a); g.add_color_stop_rgba(1, .96, .68, .26, a); cr.set_source(g); cr.fill()
+        else: cr.set_source_rgba(1, 1, 1, (.16 if en else .07) * a); cr.fill_preserve(); cr.set_source_rgba(1, .84, .50, .55 * a); cr.set_line_width(1.4); cr.stroke()
+        self.texto(cr, t, x + w / 2, y + h / 2 - 11, 17, (.12, .08, .02) if principal else (1, .93, .78), a, 600); self.botones.append((n, (x, y, w, h)))
+    def dibujar(self, w, cr):
+        al = w.get_allocation(); aw, ah = al.width, al.height; self.k = min(aw / W, ah / H); self.ox = (aw - W * self.k) / 2; self.oy = (ah - H * self.k) / 2; ahora = time.monotonic(); t = ahora - self.t0
+        g = cairo.LinearGradient(0, 0, 0, ah); g.add_color_stop_rgb(0, .016, .030, .075); g.add_color_stop_rgb(1, .035, .062, .175); cr.set_source(g); cr.paint()
+        cr.translate(self.ox, self.oy); cr.scale(self.k, self.k); self.botones = []; q = None if self.ta is None else ahora - self.ta
+        nieve = 1.0 if q is None else 1 - suave(q / 1.2)
+        if nieve > 0:
+            for x, y, r, v, f in self.nieve: cr.arc((x + 16 * math.sin(t * .6 + f)) % W, (y + v * t) % H, r, 0, 6.2832); cr.set_source_rgba(.80, .90, 1, .55 * nieve); cr.fill()
+        if q is None:
+            e = suave(t / .8); self.luz(cr, CX, CY + 10, 330, (.18, .42, 1), .42 * e); self.luz(cr, CX, CY - 60, 190, ORO, (.20 + .07 * math.sin(t * 2.6) + (.14 if self.sobre == "caja" else 0)) * e)
+            self.texto(cr, "¡Feliz Navidad!" if navidad() else "¡Sorpresa!", CX, 84, 46, (1, .86, .55), e, 700); self.texto(cr, "UMBRA te dejó un regalo", CX, 146, 23, (.86, .93, 1), e)
+            c = t % 3.2; m = math.sin(c * 26) * .035 * (1 - c / .7) if c < .7 else 0; z = 1 + .012 * math.sin(t * 2) + (.04 if self.sobre == "caja" else 0)
+            cr.save(); cr.translate(CX, CY + 24 + 120); cr.rotate(m); cr.scale(z, z); cr.translate(0, -120); self.caja(cr, None, e); cr.restore()
+            self.texto(cr, "Tócalo para abrirlo", CX, 600, 20, (1, .90, .68), e * (.65 + .35 * math.sin(t * 3)), 600)
+            w2, h2 = self.texto(cr, "Abrir después", CX, 660, 15, (.62, .72, .90), e * (1 if self.sobre == "despues" else .7)); self.botones.append(("despues", (CX - w2 / 2 - 14, 650, w2 + 28, 40)))
+            return False
+        # ---- se abre
+        sube = suave((q - .75) / 1.5); ly = CY - 40 + (196 - (CY - 40)) * sube; brillo = suave((q - .45) / .8); calma = suave((q - 2.6) / 1.6); giro = min(q, 9) * .16
+        self.rayos(cr, CX, ly, 640 - 210 * calma, giro, .62 * brillo * (1 - .55 * calma)); self.rayos(cr, CX, ly, 470 - 150 * calma, -giro * 1.4 + .3, .42 * brillo * (1 - .55 * calma), 10)
+        self.luz(cr, CX, ly, 430 - 110 * calma, ORO, .80 * brillo * (1 - .42 * calma))
+        ca = 1 - suave((q - 1.7) / .8)
+        if ca > 0:
+            m = math.sin(q * 60) * .05 * (1 - lim(q / .45)) if q < .45 else 0
+            hz = suave((q - .5) / .4) * ca                                         # chorro de luz que sale de la caja
+            if hz > 0:
+                g = cairo.LinearGradient(0, CY - 40, 0, CY - 420); g.add_color_stop_rgba(0, 1, .90, .62, .85 * hz); g.add_color_stop_rgba(1, 1, .80, .40, 0); cr.set_source(g); cr.move_to(CX - 112, CY - 44); cr.line_to(CX - 300, CY - 420); cr.line_to(CX + 300, CY - 420); cr.line_to(CX + 112, CY - 44); cr.close_path(); cr.fill()
+            cr.save(); cr.translate(CX, CY + 24 + 120 + 60 * (1 - ca)); cr.rotate(m); cr.translate(0, -120); self.caja(cr, q, ca); cr.restore()
+        if q < 4.2:
+            for an, v, r, d, f in self.chispas:
+                u = q - .55 - d
+                if 0 < u < 2.6: x = CX + math.cos(an) * v * u * .8; y = CY - 50 + math.sin(an) * v * u * .95 + 95 * u * u; o = (1 - u / 2.6) * (.6 + .4 * math.sin(u * 14 + f)); poli(cr, ((x, y - r * 1.5), (x + r, y), (x, y + r * 1.5), (x - r, y)), ORO2 if r > 3 else ORO, o)
+        fl = lim(1 - abs(q - .85) / .38) * .75
+        if fl > 0: self.luz(cr, CX, CY - 60, 900, (1, .95, .80), fl)
+        if self.logo and sube > 0:
+            s = 250 * (.18 + .82 * rebote((q - .75) / 1.4)) / 420.0; fy = 5 * math.sin(q * 1.5) * (0 if self.fin else 1); cr.save(); cr.translate(CX, ly + fy); cr.scale(s, s); Gdk.cairo_set_source_pixbuf(cr, self.logo, -self.logo.get_width() / 2, -self.logo.get_height() / 2); cr.paint_with_alpha(suave((q - .75) / .35)); cr.restore()
+        a = suave((q - 2.3) / .6)
+        if a > 0: self.texto(cr, "UMBRA OS " + VER, CX, 326, 42, (1, .90, .66), a, 700); self.texto(cr, "Esto es lo nuevo", CX, 380, 19, (.80, .89, 1), a)
+        for i, (n, d) in enumerate(NUEVO):
+            a = suave((q - 2.7 - i * .16) / .5)
+            if a <= 0: continue
+            x = 90 + (i % 2) * 430; y = 430 + (i // 2) * 66 + 14 * (1 - a); poli(cr, ((x, y + 4), (x + 8, y + 14), (x, y + 24), (x - 8, y + 14)), ORO, a); self.texto(cr, n, x + 24, y, 19, (1, 1, 1), a, 600, False, 370); self.texto(cr, d, x + 24, y + 26, 14.5, (.70, .80, .96), a, 400, False, 380)
+        a = suave((q - 3.8) / .5)
+        if a > 0: self.boton(cr, "temas", "Ponerlo a mi gusto", CX - 222, 646, 212, 46, a, True); self.boton(cr, "listo", "¡Me gusta!", CX + 10, 646, 212, 46, a, False)
+        return False
+
+if __name__ == "__main__":
+    Regalo(); Gtk.main()

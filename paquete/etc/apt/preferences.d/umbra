@@ -1,0 +1,8 @@
+# De este repositorio solo se aceptan paquetes de UMBRA; todo lo demas viene de Debian.
+Package: *
+Pin: origin "zixlap.github.io"
+Pin-Priority: -1
+
+Package: umbra-*
+Pin: origin "zixlap.github.io"
+Pin-Priority: 500

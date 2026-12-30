@@ -1,0 +1,50 @@
+#!/bin/sh
+set -e
+if [ "$1" = configure ]; then
+  # imagenes del logo viejo (se instalaron con la ISO 1.0, no eran de ningun paquete)
+  for f in \
+/usr/share/umbra/fondos/umbra-ton618.png \
+/usr/share/umbra/fondos/umbra-ton618-v2.png \
+/usr/share/umbra/fondos/umbra-logo-discreto.png \
+/usr/share/umbra/fondos/umbra-eclipse.jpg \
+/usr/share/plymouth/themes/umbra/logo.png \
+/usr/share/plymouth/themes/umbra/ring1.png \
+/usr/share/plymouth/themes/umbra/ring2.png \
+/usr/share/plymouth/themes/umbra/ring3.png \
+/usr/share/plymouth/themes/umbra/dot.png \
+  ; do rm -f "$f"; done
+  # la rayita azul encima del boton de actualizaciones
+  t=/usr/share/themes/Umbra/gtk-3.0/gtk.css; [ -f "$t" ] && sed -i 's/ *border-top: 1px solid #1b2a5c;//' "$t" || true
+  # el bloqueo decia "Debian 1.0": ahora dice la version de UMBRA. Solo cambia ese texto; se prueba antes de poner.
+  for b in /usr/libexec/xsecurelock/saver_umbra /usr/lib/xsecurelock/saver_umbra; do
+    [ -f "$b" ] && [ ! -L "$b" ] && grep -q 'Debian {base}' "$b" || continue
+    n="$b.umbra-nuevo"; cp -p "$b" "$n"
+    sed -i 's/osr\.get("VERSION_ID", "")/run(["dpkg-query", "-W", "-f=${Version}", "umbra-sistema"], 2).strip()/; s/ · Debian {base}/ {base}/' "$n"
+    if python3 -I -c 'import sys; compile(open(sys.argv[1]).read(), "x", "exec")' "$n" 2>/dev/null; then mv -f "$n" "$b"; else rm -f "$n"; fi
+  done
+  # 1.2: el bloqueo y el inicio de sesion toman el color del tema
+  for b in /usr/libexec/xsecurelock/saver_umbra /usr/lib/xsecurelock/saver_umbra; do [ -f "$b" ] && python3 -I /usr/local/lib/umbra/parche_bloqueo.py "$b" || true; done
+  mkdir -p /var/lib/umbra/login; chmod 755 /var/lib/umbra /var/lib/umbra/login
+  [ -e /var/lib/umbra/login/fondo ] || ln -sfn /usr/share/backgrounds/umbra/login.png /var/lib/umbra/login/fondo
+  [ -e /var/lib/umbra/login/logo ] || ln -sfn /usr/share/umbra/umbra-logo-celeste.png /var/lib/umbra/login/logo
+  c=/etc/lightdm/lightdm-gtk-greeter.conf; [ -f "$c" ] && sed -i 's#^background=/usr/share/backgrounds/umbra/login.png$#background=/var/lib/umbra/login/fondo#; s#^default-user-image=/usr/share/umbra/umbra-logo-celeste.png$#default-user-image=/var/lib/umbra/login/logo#' "$c" || true
+  # restos de cuando se construyo la ISO: una carpeta que ya no existe hacia creer que no habia internet, y las fuentes de Debian estaban dos veces
+  d=/etc/apt/sources.list.d; solo() { ! grep -vE '^[[:space:]]*(#.*)?$' "$1" | grep -qvE "$2"; }
+  if [ -f $d/packages.list ] && [ ! -e /packages ] && solo $d/packages.list 'file:/packages'; then rm -f $d/packages.list /var/lib/apt/lists/_packages_*; fi
+  if [ -f $d/zz-sources.list ] && grep -qsE '^deb https?://deb\.debian\.org/debian/? trixie main' /etc/apt/sources.list && solo $d/zz-sources.list '^deb(-src)? https?://(deb|security)\.debian\.org/'; then rm -f $d/zz-sources.list; fi
+  # el sistema se presentaba siempre como "UMBRA OS 1.0"
+  v=$(dpkg-query -W -f='${Version}' umbra-sistema 2>/dev/null | grep -oE '^[0-9]+(\.[0-9]+)*' || true)
+  for f in /usr/lib/os-release /etc/os-release /etc/issue /etc/issue.net; do
+    [ -n "$v" ] && [ -f "$f" ] && [ ! -L "$f" ] && grep -q 'UMBRA' "$f" || continue
+    sed -i -E "s/(UMBRA( OS)? )[0-9]+(\.[0-9]+)+/\\1$v/g; s/^((VERSION|VERSION_ID)=\"?)[0-9]+(\.[0-9]+)+/\\1$v/" "$f" || true
+  done
+  gtk-update-icon-cache -qf /usr/share/icons/hicolor 2>/dev/null || true
+  if [ -d /run/systemd/system ]; then
+    # se vuelven a abrir solos al tocarlos. El dock y el arranque cambian al reiniciar.
+    for p in umbra-control umbra-menu; do pkill -f "/usr/local/bin/$p" 2>/dev/null || true; done
+    # la animacion de encendido entro en la 1.1: quien ya la tiene no espera otra vez
+    if dpkg --compare-versions "${2:-0}" ge 1.1; then :
+    elif command -v update-initramfs >/dev/null 2>&1 && ! grep -qw boot=live /proc/cmdline; then update-initramfs -u || true; fi
+  fi
+fi
+exit 0

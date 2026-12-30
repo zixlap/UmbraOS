@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Regalo de UMBRA
+Comment=Muestra una sola vez lo nuevo después de actualizar
+Exec=umbra-regalo --inicio
+Icon=umbra-logo
+OnlyShowIn=XFCE;
+NoDisplay=true

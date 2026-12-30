@@ -1,0 +1,11 @@
+Package: umbra-sistema
+Version: 1.2
+Architecture: all
+Maintainer: ZIXLAP <zixlap@users.noreply.github.com>
+Section: misc
+Priority: optional
+Protected: yes
+Depends: network-manager, python3-gi, gir1.2-gtk-3.0, systemd-timesyncd | time-daemon, udisks2, x11-utils
+Homepage: https://umbraos.netlify.app
+Description: Sistema UMBRA OS
+ Programas, temas, logo y fondos de UMBRA OS, y su canal de actualizaciones.

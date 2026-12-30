@@ -1,0 +1,754 @@
+#!/usr/bin/env python3
+# UMBRA dock: barra flotante de apps (cristal oscuro). Programa propio, sin plugins de XFCE.
+# Los iconos crecen al acercar el mouse; un puntito celeste marca las apps abiertas.
+# La barra de abajo de XFCE NO se toca: sigue de respaldo.
+import os, sys, signal, subprocess, shutil, time, math
+
+import sys as _sy; _sy.path.insert(0, "/usr/local/lib/umbra")
+try: from umbra_color import tinta, color3, imagen
+except Exception:                                  # sin el modulo de color: azul UMBRA de siempre
+    def tinta(p, css): p.load_from_data(css if isinstance(css, bytes) else css.encode())
+    def color3(c): return tuple(c)
+    def imagen(pb): return pb
+
+RUN = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+PIDF = os.path.join(RUN, "umbra-dock.pid")
+CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")), "umbra")
+LOGF = os.path.join(CACHE, "dock.log")
+CACHE_ICONOS = os.path.join(CACHE, "iconos")          # copias de 64 px: el segundo arranque ya no toca el tema
+CONF = os.path.expanduser("~/.config/umbra")
+
+# (nombre, icono, comando, texto a buscar en la clase de ventana, o None = siempre lanza)
+_AC = {"t": 0.0, "mt": None, "gen": 0, "c": {"borde": (0.184, 0.42, 1.0), "claro": (0.49, 0.83, 0.99), "fondo": (0.043, 0.075, 0.188)}}
+def _ac(nombre, a=1.0):
+    """Color de la paleta UMBRA segun el fondo de pantalla (~/.config/umbra/acento.conf). Si no hay archivo: azul UMBRA."""
+    import time as _t, os as _os
+    ahora = _t.monotonic()
+    if ahora - _AC["t"] > 1.0:
+        _AC["t"] = ahora
+        try:
+            ruta = _os.path.expanduser("~/.config/umbra/acento.conf"); mt = _os.stat(ruta).st_mtime
+            if mt != _AC["mt"]:
+                nuevo = {}
+                for l in open(ruta):
+                    k, _, v = l.strip().partition("=")
+                    if k.lower() in ("borde", "claro", "fondo") and len(v) == 7 and v[0] == "#": nuevo[k.lower()] = tuple(int(v[i:i + 2], 16) / 255.0 for i in (1, 3, 5))
+                if len(nuevo) == 3: _AC["c"] = nuevo; _AC["mt"] = mt; _AC["gen"] += 1
+        except Exception: pass
+    r, g, b = _AC["c"][nombre]; return (r, g, b, a)
+
+def _acento_tick(win):
+    _ac("borde")
+    if getattr(win, "_acento_gen", None) != _AC["gen"]:
+        win._acento_gen = _AC["gen"]
+        for k in [k for k in getattr(win, "iconos", {}) if any(n.endswith("umbra/ajustes.png") for n in k)]: win.iconos.pop(k, None)   # se vuelve a tenir
+        win.queue_draw()
+    return True
+
+def primero(*opciones):
+    """primera opcion (lista de comando) cuyo programa exista; asi el dock se adapta a cada maquina"""
+    for o in opciones:
+        if shutil.which(o[0]): return o
+    return None
+
+def de_lanzador(n):
+    """comando del lanzador N de la barra de XFCE (lo que ya hacia el boton de esa barra)"""
+    import glob, shlex
+    for f in glob.glob(os.path.expanduser("~/.config/xfce4/panel/launcher-%d/*.desktop" % n)):
+        try:
+            for l in open(f):
+                if l.startswith("Exec="):
+                    c = [x for x in shlex.split(l[5:].strip()) if not x.startswith("%")]
+                    if c and shutil.which(c[0]): return c
+        except Exception: pass
+    return None
+
+MENU = primero(["umbra-toggle", "menu"], de_lanzador(3) or ["-"], ["umbra-menu"], ["xfce4-appfinder"], ["xfce4-popup-applicationsmenu"])
+CONTROL = primero(["umbra-toggle", "control"], de_lanzador(43) or ["-"], ["umbra-control"], ["xfce4-settings-manager"])
+CONTROL_EN_BARRA = os.path.exists(os.path.join(CONF, "barra-con-control"))
+APPS = [
+    ("Menu UMBRA", ["@menu"], MENU, None, MENU[0] if MENU else "-"),
+    ("Firefox", ["firefox-esr", "firefox", "web-browser"], ["firefox-esr"], "firefox", "firefox-esr"),
+    ("Archivos", ["user-home", "org.xfce.thunar", "thunar", "system-file-manager"], ["thunar"], "thunar", "thunar"),
+    ("Terminal", ["org.xfce.terminal", "xfce4-terminal", "utilities-terminal"], ["xfce4-terminal"], "terminal", "xfce4-terminal"),
+    ("Steam", ["steam", "steam_icon_roundloader", "applications-games"], ["steam"], "steam", "steam"),
+    ("Ajustes de UMBRA", ["/usr/share/umbra/ajustes.png", "preferences-system", "org.xfce.settings.manager"], ["umbra-ajustes"], "umbra-ajustes", "umbra-ajustes"),
+    ("Centro de control", ["@control"], CONTROL, None, CONTROL[0] if CONTROL else "-"),
+]
+
+ESTILOF = os.path.join(CONF, "dock-estilo.json")       # Ajustes > Barras y menu > Tu dock
+def leer_estilo():
+    """lado, tamano del icono, opacidad del fondo (0-100) y si los iconos crecen. Lo que no se entienda queda como siempre"""
+    d = {}
+    try:
+        import json
+        with open(ESTILOF) as f: d = json.load(f)
+    except Exception: pass
+    if not isinstance(d, dict): d = {}
+    lado = d.get("lado") if d.get("lado") in ("abajo", "izquierda", "derecha") else "abajo"
+    def num(k, a, b, x):
+        try: return max(a, min(b, int(d[k])))
+        except Exception: return x
+    return lado, num("tam", 20, 48, 30), num("opaco", 0, 100, 86), d.get("crecen") is not False
+def marca_estilo():
+    try: return os.stat(ESTILOF).st_mtime_ns
+    except Exception: return 0
+LADO, ICON, OPACO, CRECEN = leer_estilo(); MARCA = marca_estilo(); DE_PIE = LADO != "abajo"
+ZOOM = 0.30        # cuanto crece el icono mas cercano (38%)
+SEP = 8           # espacio entre iconos
+PAD = 10           # margen dentro de la barra
+BAR_H = ICON + 16
+HEAD = int(ICON * ZOOM) + 12      # espacio transparente arriba para que el icono crezca
+GAP_BOT = 8
+
+def log(m):
+    try:
+        os.makedirs(CACHE, exist_ok=True)
+        with open(LOGF, "a") as f: f.write("%s %s\n" % (time.strftime("%H:%M:%S"), m))
+    except Exception: pass
+
+def leer_pid():
+    try: return int(open(PIDF).read().strip())
+    except Exception: return None
+def vivo(p):
+    if not p: return False
+    try:
+        os.kill(p, 0); return "umbra-dock" in open("/proc/%d/cmdline" % p).read()
+    except Exception: return False
+
+IGNORAR = ("umbra-dock", "umbra-isla", "umbra-menu", "umbra-control", "umbra-osd", "umbra-widget", "umbra-aviso", "xfce4-panel", "xfdesktop", "desktop_window", "xfce4-notifyd", "polkit", "light-locker", "xfce4-power-manager")
+_IDX = {"t": 0.0, "m": {}}
+APPS_DIRS = [os.path.expanduser("~/.local/share/flatpak/exports/share/applications"), "/var/lib/flatpak/exports/share/applications",
+             os.path.expanduser("~/.local/share/applications"), "/usr/local/share/applications", "/usr/share/applications"]
+def desktop_de(inst, cls):
+    """(icono, nombre) del .desktop de una ventana, por StartupWMClass o por el nombre del archivo. Indice renovado cada 30 s."""
+    import glob
+    if time.time() - _IDX["t"] > 30:
+        m = {}
+        for d in APPS_DIRS:
+            for f in sorted(glob.glob(os.path.join(d, "*.desktop"))):
+                ico = wm = nom = exe = None; sec = False; oculto = False
+                try:
+                    for l in open(f, encoding="utf-8", errors="ignore"):
+                        l = l.strip()
+                        if l.startswith("["): sec = (l == "[Desktop Entry]"); continue
+                        if not sec: continue
+                        if l.startswith("Icon=") and ico is None: ico = l[5:].strip()
+                        elif l.startswith("StartupWMClass=") and wm is None: wm = l[15:].strip()
+                        elif l.startswith("Name=") and nom is None: nom = l[5:].strip()
+                        elif l.startswith("Exec=") and exe is None: exe = l[5:].strip()
+                        elif l in ("NoDisplay=true", "Hidden=true"): oculto = True
+                except Exception: continue
+                if not ico or oculto: continue
+                base = os.path.basename(f)[:-8]
+                for k in (wm, base):
+                    if k: m.setdefault(k.lower(), (ico, nom, exe))
+        _IDX.update(t=time.time(), m=m)
+    for k in (inst, cls, inst.replace("_", "-")):
+        if k and k.lower() in _IDX["m"]: return _IDX["m"][k.lower()]
+    return None
+
+def ventanas():
+    """clases de las ventanas abiertas (wmctrl -lx). Si no esta wmctrl, devuelve vacio y el dock sigue sirviendo."""
+    try:
+        out = subprocess.run(["wmctrl", "-lx"], capture_output=True, text=True, timeout=2).stdout
+        r = []
+        for l in out.splitlines():
+            p = l.split(None, 4)
+            if len(p) >= 3 and p[1] != "-1" and not any(x in p[2].lower() for x in IGNORAR): r.append(p[2].lower())
+        return r
+    except Exception: return []
+
+FIJADASF = os.path.join(CONF, "dock-fijadas")        # apps que el usuario fijo con clic derecho (JSON)
+QUITADASF = os.path.join(CONF, "dock-quitadas")      # apps de UMBRA que el usuario quito de la barra (JSON)
+MAX_FIJADAS = 6
+def leer_json(f, defecto):
+    try:
+        import json
+        with open(f) as fh: return json.load(fh)
+    except Exception: return defecto
+def guardar_json(f, valor):
+    try:
+        import json
+        os.makedirs(os.path.dirname(f), exist_ok=True)
+        with open(f + ".tmp", "w") as fh: json.dump(valor, fh, ensure_ascii=False)
+        os.replace(f + ".tmp", f)
+    except Exception as e: log("guardar %s: %r" % (f, e))
+def comando_de_exec(exe):
+    """Exec= de un .desktop -> lista de argumentos (sin %U, %f, @@...)"""
+    import shlex
+    try: return [x for x in shlex.split(exe or "") if not x.startswith("%") and not x.startswith("@@")] or None
+    except Exception: return None
+def ids_de(clave):
+    """ids de las ventanas abiertas de una app (para minimizar o cerrar)"""
+    try:
+        out = subprocess.run(["wmctrl", "-lx"], capture_output=True, text=True, timeout=2).stdout
+        return [p[0] for p in (l.split(None, 4) for l in out.splitlines()) if len(p) >= 3 and p[1] != "-1" and clave and clave in p[2].lower()]
+    except Exception: return []
+
+def main():
+    try: os.nice(10)
+    except Exception: pass
+    p = leer_pid()
+    if vivo(p) and p != os.getpid(): return 0
+    import gi
+    gi.require_version("Gtk", "3.0"); gi.require_version("Gdk", "3.0")
+    from gi.repository import Gtk, Gdk, GLib
+    import cairo
+    try:
+        gi.require_version("GdkX11", "3.0"); from gi.repository import GdkX11
+    except Exception: GdkX11 = None
+
+    _quitadas = leer_json(QUITADASF, [])
+    fijas = [a for a in APPS if a[2] and shutil.which(a[4]) and not (CONTROL_EN_BARRA and a[1][0] == "@control") and a[0] not in _quitadas]
+    for _u in leer_json(FIJADASF, [])[:MAX_FIJADAS]:
+        try:
+            if _u["cmd"] and shutil.which(_u["cmd"][0]): fijas.append((_u["nombre"], _u["iconos"], _u["cmd"], _u["clave"], _u["cmd"][0], True))
+        except Exception: pass
+    ORDENF = os.path.join(CONF, "dock-orden")           # orden elegido arrastrando los iconos (un nombre por linea)
+    try:
+        _orden = [l.strip() for l in open(ORDENF) if l.strip()]
+        fijas = sorted(fijas, key=lambda a: _orden.index(a[0]) if a[0] in _orden else 999)     # los nuevos van al final
+    except Exception: pass
+    if not fijas: log("no hay apps para el dock"); return 1
+    global ICON, BAR_H, HEAD
+    try:                                              # lo que cabe en esta pantalla, a lo ancho o a lo alto
+        _d = Gdk.Display.get_default(); _g = (_d.get_primary_monitor() or _d.get_monitor(0)).get_geometry(); CABE = (_g.height - 150) if DE_PIE else (_g.width - 40)
+    except Exception: CABE = 700 if DE_PIE else 1000
+    while ICON > 20 and 2 * PAD + (len(fijas) + 1) * (ICON + SEP) > CABE: ICON -= 1          # muchas apps: iconos un poco mas chicos antes que salirse
+    BAR_H = ICON + 16; HEAD = int(ICON * ZOOM) + 12
+    MAXN = max(len(fijas) + 1, min(len(fijas) + 7 + MAX_FIJADAS, (CABE - 2 * PAD + SEP) // (ICON + SEP)))       # espacio para apps nuevas sin salirse de la pantalla
+    WIN_W = 2 * PAD + MAXN * ICON + (MAXN - 1) * SEP + 2 * 40 + int(ICON * ZOOM)
+    WIN_H = BAR_H + HEAD + GAP_BOT
+    # De pie, lo largo va hacia abajo. WIN_W es siempre lo largo y WIN_H lo hondo; "v" se mide desde el borde de la pantalla hacia adentro.
+    ANCHO, ALTO = (WIN_H, WIN_W) if DE_PIE else (WIN_W, WIN_H)
+    def largo(x, y): return y if DE_PIE else x
+    def hondo(x, y): return x if LADO == "izquierda" else (ANCHO - x if LADO == "derecha" else ALTO - y)
+    def caja(u, v, du, dv):
+        """rectangulo de la barra acostada -> rectangulo en la ventana"""
+        return (v, u, dv, du) if LADO == "izquierda" else ((ANCHO - v - dv, u, dv, du) if LADO == "derecha" else (u, ALTO - v - dv, du, dv))
+    SOLO = os.path.exists(os.path.join(CONF, "dock-solo")) and open(os.path.join(CONF, "dock-solo")).read().strip() == "1"
+
+    class Dock(Gtk.Window):
+        def __init__(self):
+            super().__init__(type=Gtk.WindowType.TOPLEVEL)
+            self.set_title("umbra-dock"); self.set_decorated(False); self.set_app_paintable(True)
+            self.set_skip_taskbar_hint(True); self.set_skip_pager_hint(True); self.set_keep_above(True); self.stick()
+            self.set_accept_focus(False); self.set_focus_on_map(False); self.set_resizable(False)
+            self.set_type_hint(Gdk.WindowTypeHint.DOCK)
+            scr = self.get_screen(); vis = scr.get_rgba_visual()
+            self.componiendo = bool(vis) and scr.is_composited()
+            if vis: self.set_visual(vis)
+            scr.connect("composited-changed", lambda *_: (setattr(self, "componiendo", bool(scr.get_rgba_visual()) and scr.is_composited()), self.queue_draw()))      # puede arrancar antes que las transparencias
+            self.set_size_request(ANCHO, ALTO); self.set_default_size(ANCHO, ALTO); self.sin_zoom = not CRECEN
+            self.add_events(Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.LEAVE_NOTIFY_MASK | Gdk.EventMask.ENTER_NOTIFY_MASK | Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK)
+            self.connect("draw", self.on_draw); self.connect("motion-notify-event", self.on_motion)
+            self.connect("leave-notify-event", self.on_leave); self.connect("enter-notify-event", self.on_enter)
+            self.connect("button-press-event", self.on_click); self.connect("button-release-event", self.on_suelta); self.connect("map-event", self.on_map)
+            self.mx = None; self.anim = False; self.hover = -1; self.dentro = False; self.arr = None; self.arr_x = 0.0
+            self.iconos = {}; self.pend = []; self.pend_it = {}; self.cargando = False; self.tema = Gtk.IconTheme.get_default()
+            for _d in (os.path.expanduser("~/.local/share/flatpak/exports/share/icons"), "/var/lib/flatpak/exports/share/icons"):
+                try: self.tema.append_search_path(_d)          # iconos oficiales de las apps de la Tienda (Flatpak)
+                except Exception: pass
+            self.tema.connect("changed", self.tema_cambio)
+            # items = fijas + abiertas que no estan fijas
+            self.items = [dict(nombre=a[0], iconos=a[1], cmd=a[2], clave=a[3], abierta=False, extra=False, esc=1.0, meta=1.0, usuario=len(a) > 5) for a in fijas]
+            self.mover()
+
+        @property
+        def n(self): return len(self.items)
+        @property
+        def bar_w(self): return 2 * PAD + self.n * ICON + (self.n - 1) * SEP
+
+        def mover(self):
+            try:
+                d = Gdk.Display.get_default(); m = d.get_primary_monitor() or d.get_monitor(0)
+                g = m.get_geometry() if SOLO else m.get_workarea()
+                self.x0 = g.x + (g.width - WIN_W) // 2; self.y0 = g.y + g.height - WIN_H + (4 if SOLO else 0)
+                if DE_PIE:
+                    g = m.get_geometry(); self.x0 = g.x if LADO == "izquierda" else g.x + g.width - ANCHO; self.y0 = g.y + (g.height - ALTO) // 2
+                self.reservar(g)
+            except Exception:
+                s = self.get_screen(); self.x0 = (s.get_width() - WIN_W) // 2; self.y0 = s.get_height() - WIN_H - 8
+            self.move(self.x0, self.y0)
+        def reservar(self, g):
+            """las ventanas maximizadas dejan libre el espacio del dock (de pie, o acostado cuando es grande)"""
+            v = [0] * 12; h = GAP_BOT + BAR_H + (6 if DE_PIE else -4); s = self.get_screen()
+            if LADO == "izquierda" and g.x == 0: v[0], v[4], v[5] = h, g.y, g.y + g.height - 1
+            elif LADO == "derecha" and g.x + g.width == s.get_width(): v[1], v[6], v[7] = h, g.y, g.y + g.height - 1
+            elif LADO == "abajo" and SOLO and ICON > 30 and g.y + g.height == s.get_height(): v[3], v[10], v[11] = h, g.x, g.x + g.width - 1
+            if v == getattr(self, "_reservado", [0] * 12): return
+            w = self.get_window()
+            if not w or not hasattr(w, "get_xid") or not shutil.which("xprop"): return
+            for p, t in (("_NET_WM_STRUT_PARTIAL", v), ("_NET_WM_STRUT", v[:4])):
+                try: subprocess.Popen(["xprop", "-id", hex(w.get_xid()), "-f", p, "32c", "-set", p, ", ".join(map(str, t))], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                except Exception as e: log("reservar: %r" % e); return
+            self._reservado = v
+        def on_map(self, *_):
+            GLib.timeout_add(300, lambda: (self.mover(), self.forma(), False)[2])
+            if not getattr(self, "_vigila_pantalla", False):     # UMBRA: si cambia la resolucion, el dock se recoloca solo
+                self._vigila_pantalla = True
+                try: self.get_screen().connect("monitors-changed", lambda *_: GLib.timeout_add(800, lambda: (self.mover(), self.forma(), False)[2]))
+                except Exception: pass
+            return False
+
+        def forma(self):
+            """zona que recibe el mouse: la barra y el aire de arriba (fija; no cambia al entrar o salir)"""
+            try:
+                w = self.get_window()
+                if not w: return
+                x = (WIN_W - self.bar_w) // 2
+                q = caja(int(x - 6), 0 if DE_PIE else GAP_BOT, int(self.bar_w) + 12, WIN_H - (0 if DE_PIE else GAP_BOT)); w.input_shape_combine_region(cairo.Region(cairo.RectangleInt(*map(int, q))), 0, 0)
+            except Exception as e: log("forma: %r" % e)
+
+        def icono(self, it, px=None):
+            """pixbuf grande (64 px) SOLO si ya esta listo. Nunca carga aqui: cargar iconos dentro de on_draw
+            bloqueaba el bucle principal (>4 s en una PC lenta) y el guardian reiniciaba el dock en bucle."""
+            k = tuple(it["iconos"])
+            if k in self.iconos: return self.iconos[k]
+            if k not in self.pend:
+                self.pend.append(k); self.pend_it[k] = it
+                if not self.cargando: self.cargando = True; GLib.timeout_add(25, self.paso_carga)
+            return None
+
+        def tema_cambio(self, *_):
+            """cambiaron los iconos del sistema (por ejemplo, las carpetas tomaron otro color): se vuelven a cargar, y los de antes siguen a la vista mientras"""
+            if getattr(self, "_tc", None): GLib.source_remove(self._tc)
+            def ya():
+                self._tc = None
+                for k in list(self.iconos):
+                    if not any(n.startswith("/") for n in k) and k not in self.pend: self.pend.append(k)
+                if self.pend and not self.cargando: self.cargando = True; GLib.timeout_add(25, self.paso_carga)
+                return False
+            self._tc = GLib.timeout_add(500, ya)
+        def ruta_cache(self, k):
+            import hashlib
+            try: tema = Gtk.Settings.get_default().get_property("gtk-icon-theme-name") or ""
+            except Exception: tema = ""
+            try: tema += open(os.path.expanduser("~/.local/share/icons/%s/color" % tema)).read()      # las carpetas del color del tema reusan el mismo nombre
+            except Exception: pass
+            return os.path.join(CACHE_ICONOS, hashlib.md5((tema + "|" + "|".join(k)).encode()).hexdigest() + ".png")
+
+        def cargar_uno(self, k):
+            """carga UN icono: primero la copia en disco (rapida), si no, el tema; y guarda la copia"""
+            from gi.repository import GdkPixbuf
+            def a64(pb):                                                      # todo icono termina en 64 px
+                if pb is None: return None
+                w, h = pb.get_width(), pb.get_height()
+                if max(w, h) <= 64: return pb                              # solo se achican los grandes
+                f = 64.0 / max(w, h)
+                return pb.scale_simple(max(1, round(w * f)), max(1, round(h * f)), GdkPixbuf.InterpType.HYPER)
+            propio = any(n.startswith("/") for n in k)                          # iconos de ruta: se cargan directo (si cambian, se ven al instante)
+            rc = self.ruta_cache(k)
+            try:
+                if not propio and os.path.exists(rc): return a64(GdkPixbuf.Pixbuf.new_from_file(rc))
+            except Exception: pass
+            pb = None
+            for nom in k:
+                try:
+                    if nom.startswith("/"):                                  # icono propio de UMBRA (ruta)
+                        if os.path.exists(nom): pb = GdkPixbuf.Pixbuf.new_from_file_at_size(nom, 64, 64); pb = imagen(pb) if nom.endswith("umbra/ajustes.png") else pb; break
+                        continue
+                    if self.tema.has_icon(nom): pb = self.tema.load_icon(nom, 64, 0); break
+                except Exception: pass
+            if pb is None:
+                try: pb = self.tema.load_icon("application-x-executable", 64, 0)
+                except Exception: pb = None
+            pb = a64(pb)
+            if pb is not None and not propio:
+                try:
+                    os.makedirs(CACHE_ICONOS, exist_ok=True); pb.savev(rc + ".tmp", "png", [], []); os.replace(rc + ".tmp", rc)
+                except Exception: pass
+            return pb
+
+        def paso_carga(self):
+            """un icono por vuelta, con respiro entre cada uno: el escritorio nunca se atora"""
+            if not self.pend: self.cargando = False; return False
+            k = self.pend.pop(0); self.pend_it.pop(k, None)
+            try: self.iconos[k] = self.cargar_uno(k)
+            except Exception as e: self.iconos[k] = None; log("icono %r: %r" % (k[:1], e))
+            self.queue_draw()
+            return True
+
+        def centros(self):
+            x = (WIN_W - self.bar_w) / 2 + PAD
+            return [x + i * (ICON + SEP) + ICON / 2.0 for i in range(self.n)]
+
+        def on_enter(self, *_):
+            self.dentro = True
+            if not getattr(self, "guardia", False): self.guardia = True; GLib.timeout_add(400, self.vigilar_puntero)
+            return False
+        def vigilar_puntero(self):
+            """red de seguridad: si se perdio el evento de salida, el zoom se quita solo"""
+            try:
+                w = self.get_window(); seat = Gdk.Display.get_default().get_default_seat()
+                _win, x, y, _m = w.get_device_position(seat.get_pointer())
+                fuera = not (0 <= x <= ANCHO and 0 <= y <= ALTO) or (hondo(x, y) > GAP_BOT + BAR_H + 4 and not any(it["esc"] > 1.01 for it in self.items))
+            except Exception: fuera = True
+            if fuera or not self.dentro:
+                self.guardia = False
+                if self.dentro or any(it["esc"] > 1.01 or it["meta"] > 1.01 for it in self.items): self.on_leave()
+                return False
+            return True
+        def on_leave(self, *_):
+            self.mx = None; self.hover = -1; self.dentro = False; self.fijar_metas(); self.animar(); return False
+        def on_motion(self, _w, ev):
+            if self.arr:
+                if not (ev.state & Gdk.ModifierType.BUTTON1_MASK): return self.on_suelta(None, None)       # se perdio el "soltar": termina el arrastre
+                if not self.arr["moved"] and abs(largo(ev.x, ev.y) - self.arr["x0"]) > 8:
+                    self.arr["moved"] = True; self.arr["it"]["arr"] = True; self.mx = None; self.fijar_metas(); self.animar()
+                if self.arr["moved"]: self.arrastrar(largo(ev.x, ev.y))
+                return False
+            self.mx = largo(ev.x, ev.y); self.fijar_metas(); self.animar(); return False
+
+        def arrastrar(self, x):
+            """el icono sigue al puntero; los demas se acomodan al cruzar sus posiciones"""
+            it = self.arr["it"]; paso = ICON + SEP; npin = sum(1 for i in self.items if not i["extra"])
+            x1 = (WIN_W - self.bar_w) / 2 + PAD + ICON / 2.0
+            self.arr_x = min(max(x, x1), x1 + (npin - 1) * paso)
+            destino = max(0, min(npin - 1, int(round((self.arr_x - x1) / paso))))
+            idx = self.items.index(it)
+            while idx != destino:
+                st = 1 if destino > idx else -1; otro = self.items[idx + st]
+                self.items[idx], self.items[idx + st] = otro, it
+                otro["off"] = st * paso            # el desplazado parte de donde estaba y se desliza a su lugar nuevo
+                idx += st
+            self.animar(); self.queue_draw()
+
+        def guardar_orden(self):
+            try:
+                with open(ORDENF, "w") as f:
+                    for it in self.items:
+                        if not it["extra"]: f.write(it["nombre"] + "\n")
+            except Exception as e: log("orden: %r" % e)
+
+        def on_suelta(self, _w, ev):
+            a = self.arr; self.arr = None
+            if not a: return True
+            a["it"]["arr"] = False
+            if a["moved"]: self.guardar_orden(); log("orden guardado"); self.fijar_metas(); self.animar()
+            else: self.activar(a["it"])
+            self.queue_draw(); return True
+        def fijar_metas(self):
+            c = self.centros()
+            for i, it in enumerate(self.items):
+                it["meta"] = 1.0 if (self.mx is None or getattr(self, "sin_zoom", False)) else 1.0 + ZOOM * math.exp(-((abs(self.mx - c[i])) / 58.0) ** 2)
+            if self.mx is not None and c:
+                h = min(range(self.n), key=lambda i: abs(self.mx - c[i]))
+                self.hover = h if abs(self.mx - c[h]) <= ICON / 2.0 + SEP / 2.0 else -1
+        def animar(self):
+            if not self.anim: self.anim = True; self.ultimo = None; self.add_tick_callback(self.tick)
+        def tick(self, _w, reloj):
+            t = reloj.get_frame_time() / 1e6
+            dt = .016 if self.ultimo is None else min(.05, max(.001, t - self.ultimo)); self.ultimo = t
+            k = 1 - math.exp(-dt * 15.0)          # suavizado por tiempo: igual de fluido a cualquier velocidad de pantalla
+            seguir = False
+            for it in self.items:
+                o = it.get("off", 0.0)
+                if o:
+                    it["off"] = 0.0 if abs(o) < .4 else o * (1 - k); seguir = True
+                d = it["meta"] - it["esc"]
+                if abs(d) < .0015: it["esc"] = it["meta"]
+                else: it["esc"] += d * k; seguir = True
+            if any(it.get("lanz") for it in self.items): seguir = True
+            self.queue_draw()
+            if not seguir: self.anim = False
+            return seguir
+
+        def indice(self, x):
+            c = self.centros()
+            if not c: return -1
+            h = min(range(self.n), key=lambda i: abs(x - c[i]))
+            return h if abs(x - c[h]) <= ICON / 2.0 + SEP / 2.0 + 4 else -1
+
+        def on_click(self, _w, ev):
+            h = self.indice(largo(ev.x, ev.y))          # el icono se calcula con el clic mismo, no con el ultimo movimiento
+            log("clic x=%.0f y=%.0f boton=%s icono=%s" % (ev.x, ev.y, ev.button, h))
+            if ev.button == 3 and h >= 0: self.menu_contexto(self.items[h], ev); return True
+            if ev.button != 1 or h < 0: return True
+            it = self.items[h]
+            if it["extra"]: self.activar(it); return True
+            self.arr = {"it": it, "x0": largo(ev.x, ev.y), "moved": False}       # se decide al soltar: clic = abrir, arrastre = reordenar
+            return True
+
+        def estilo_menu(self):
+            """CSS del menu con la paleta UMBRA y el acento del fondo actual (cristal oscuro, bordes redondeados)."""
+            hx = lambda c, a=1.0: "rgba(%d,%d,%d,%.2f)" % (int(c[0] * 255), int(c[1] * 255), int(c[2] * 255), a)
+            b, cl, f = _ac("borde"), _ac("claro"), _ac("fondo")
+            css = """
+            window.popup, window.popup.background { background-color: transparent; }
+            window.popup decoration { border-radius: 16px; box-shadow: 0 10px 28px rgba(0,0,0,0.55); }
+            menu.umbra-menu, .umbra-menu { background-color: %s; border: 1px solid %s; border-radius: 16px; padding: 8px; }
+            .umbra-menu menuitem { color: #EAF4FF; padding: 9px 14px; border-radius: 10px; min-height: 18px; }
+            .umbra-menu menuitem:hover { background-color: %s; color: #FFFFFF; }
+            .umbra-menu menuitem:disabled, .umbra-menu menuitem:disabled label { color: rgba(234,244,255,0.32); }
+            .umbra-menu menuitem image { color: %s; }
+            .umbra-menu menuitem:hover image { color: #FFFFFF; }
+            .umbra-menu menuitem.cab, .umbra-menu menuitem.cab:hover { background-color: transparent; padding: 6px 12px 8px 12px; }
+            .umbra-menu menuitem.cab label { color: #FFFFFF; font-weight: 700; }
+            .umbra-menu menuitem.peligro, .umbra-menu menuitem.peligro image { color: #FF9A9A; }
+            .umbra-menu menuitem.peligro:hover { background-color: rgba(255,80,90,0.85); color: #FFFFFF; }
+            .umbra-menu separator { background-color: %s; min-height: 1px; margin: 6px 8px; }
+            """ % (hx(f, 0.97), hx(b, 0.65), hx(b, 0.92), hx(cl), hx(cl, 0.20))
+            if not hasattr(self, "_css_menu"):
+                self._css_menu = Gtk.CssProvider()
+                Gtk.StyleContext.add_provider_for_screen(self.get_screen(), self._css_menu, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
+            self._css_menu.load_from_data(css.encode())
+
+        def icono_menu(self, nombres):
+            for n in nombres:
+                if self.tema.has_icon(n): return Gtk.Image.new_from_icon_name(n, Gtk.IconSize.MENU)
+            return Gtk.Image()
+
+        def menu_contexto(self, it, ev):
+            """clic derecho: Nueva ventana / Minimizar / Fijar o Quitar / Cerrar todas, con el estilo de UMBRA"""
+            if it["iconos"] and str(it["iconos"][0]).startswith("@"): return          # menu UMBRA y centro de control: sin menu
+            try: self.estilo_menu()
+            except Exception as e: log("estilo menu: %r" % e)
+            cmd = it["cmd"] or it.get("exe")
+            m = Gtk.Menu(); m.get_style_context().add_class("umbra-menu"); self._menu = m
+            # encabezado: icono y nombre de la app
+            cab = Gtk.MenuItem(); cab.get_style_context().add_class("cab"); caja = Gtk.Box(spacing=10)
+            pb = self.icono(it)
+            if pb is not None:
+                try:
+                    from gi.repository import GdkPixbuf
+                    caja.pack_start(Gtk.Image.new_from_pixbuf(pb.scale_simple(22, 22, GdkPixbuf.InterpType.BILINEAR)), False, False, 0)
+                except Exception: pass
+            caja.pack_start(Gtk.Label(label=it["nombre"], xalign=0.0), False, False, 0); cab.add(caja)
+            m.append(cab); m.append(Gtk.SeparatorMenuItem())          # el encabezado no hace nada al hacer clic
+            def opcion(texto, iconos, fn, activo=True, clase=None):
+                mi = Gtk.MenuItem(); b = Gtk.Box(spacing=12)
+                b.pack_start(self.icono_menu(iconos), False, False, 0); b.pack_start(Gtk.Label(label=texto, xalign=0.0), True, True, 0); mi.add(b)
+                if clase: mi.get_style_context().add_class(clase)
+                mi.set_sensitive(bool(activo)); mi.connect("activate", lambda *_: fn()); m.append(mi)
+            opcion("Nueva ventana", ["window-new-symbolic", "tab-new-symbolic", "list-add-symbolic"], lambda: self.nueva_ventana(it, cmd), cmd)
+            opcion("Minimizar ventana", ["window-minimize-symbolic", "go-down-symbolic"], lambda: self.minimizar(it), it["abierta"])
+            if it["extra"]:
+                lleno = sum(1 for i in self.items if i.get("usuario")) >= MAX_FIJADAS
+                opcion("Fijar en la barra" + (" (máximo %d)" % MAX_FIJADAS if lleno else ""), ["view-pin-symbolic", "pin-symbolic", "bookmark-new-symbolic", "list-add-symbolic"],
+                       lambda: self.fijar(it, cmd), cmd and not lleno)
+            else:
+                opcion("Quitar de la barra", ["view-pin-symbolic", "pin-symbolic", "list-remove-symbolic"], lambda: self.quitar(it))
+            m.append(Gtk.SeparatorMenuItem())
+            opcion("Cerrar todas las ventanas", ["window-close-symbolic", "process-stop-symbolic"], lambda: self.cerrar_todas(it), it["abierta"], "peligro")
+            m.show_all()
+            try:                                             # centrado justo encima del icono
+                cx = self.centros()[self.items.index(it)]
+                r = Gdk.Rectangle(); r.x, r.y, r.width, r.height = map(int, caja(int(cx) - 1, GAP_BOT + BAR_H + 4, 2, 2)); G = Gdk.Gravity
+                m.popup_at_rect(self.get_window(), r, *{"abajo": (G.NORTH, G.SOUTH), "izquierda": (G.EAST, G.WEST), "derecha": (G.WEST, G.EAST)}[LADO], ev)
+            except Exception:
+                try: m.popup_at_pointer(ev)
+                except Exception: m.popup(None, None, None, None, ev.button, ev.time)
+
+        def nueva_ventana(self, it, cmd):
+            try:
+                subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True); log("nueva ventana: %s" % " ".join(cmd))
+            except Exception as e: log("nueva ventana %s: %r" % (it["nombre"], e))
+
+        def minimizar(self, it):
+            d = Gdk.Display.get_default()
+            for wid in ids_de(it["clave"]):
+                try:
+                    if GdkX11 is None: raise RuntimeError("sin GdkX11")
+                    GdkX11.X11Window.foreign_new_for_display(d, int(wid, 16)).iconify()
+                except Exception:
+                    subprocess.Popen(["wmctrl", "-i", "-r", wid, "-b", "add,hidden"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        def cerrar_todas(self, it):
+            for wid in ids_de(it["clave"]):                 # como darle a la X: cada app puede preguntar si guardar
+                subprocess.Popen(["wmctrl", "-i", "-c", wid], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            GLib.timeout_add(1500, self.revisar)
+
+        def fijar(self, it, cmd):
+            q = leer_json(QUITADASF, [])
+            base = next((a for a in APPS if a[3] and a[3] in (it["clave"] or "") and a[0] in q), None)
+            if base:                                         # era una app de UMBRA que se habia quitado: vuelve como antes
+                q.remove(base[0]); guardar_json(QUITADASF, q)
+                it.update(nombre=base[0], iconos=base[1], cmd=base[2], clave=base[3])
+            else:
+                u = [x for x in leer_json(FIJADASF, []) if x.get("clave") != it["clave"]]
+                u.append(dict(nombre=it["nombre"], iconos=[x for x in it["iconos"] if x][:4], cmd=cmd, clave=it["clave"]))
+                guardar_json(FIJADASF, u[:MAX_FIJADAS])
+                it["cmd"] = cmd; it["usuario"] = True
+            it["extra"] = False
+            pf = [i for i in self.items if not i["extra"]]; ex = [i for i in self.items if i["extra"]]
+            self.items = pf + ex; self.guardar_orden(); log("fijada: %s" % it["nombre"])
+            self.fijar_metas(); self.forma(); self.revisar(); self.queue_draw()
+
+        def quitar(self, it):
+            if it.get("usuario"):
+                guardar_json(FIJADASF, [x for x in leer_json(FIJADASF, []) if x.get("clave") != it["clave"]])
+            else:
+                q = leer_json(QUITADASF, [])
+                if it["nombre"] not in q: q.append(it["nombre"]); guardar_json(QUITADASF, q)
+            self.items = [i for i in self.items if i is not it]; self.guardar_orden(); log("quitada: %s" % it["nombre"])
+            self.fijar_metas(); self.forma(); self.revisar(); self.queue_draw()
+
+        def activar(self, it):
+            try:
+                if it["clave"] and it["abierta"] and shutil.which("wmctrl"):
+                    subprocess.Popen(["wmctrl", "-x", "-a", it["clave"]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                elif it["cmd"]:
+                    if it.get("lanz") and time.time() - it["lanz"] < 20:
+                        log("ignorado: %s ya se esta abriendo" % it["nombre"]); return True
+                    subprocess.Popen(it["cmd"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                    log("lanzado: %s" % " ".join(it["cmd"]))
+                    if it["clave"]:                                   # apps con ventana: rebota hasta que aparezca
+                        it["lanz"] = time.time(); self.animar()
+                        if not getattr(self, "vig_lanz", False): self.vig_lanz = True; GLib.timeout_add(500, self.revisar_lanz)
+                    else: GLib.timeout_add(1500, self.revisar)
+            except Exception as e: log("lanzar %s: %r" % (it["nombre"], e))
+            return True
+
+        def revisar_lanz(self):
+            self.revisar()
+            sigue = any(it.get("lanz") for it in self.items)
+            if not sigue: self.vig_lanz = False
+            return sigue
+
+        def revisar(self):
+            cl = ventanas()
+            pf = [it for it in self.items if not it["extra"]]
+            for it in pf:
+                it["abierta"] = bool(it["clave"]) and any(it["clave"] in c for c in cl)
+                if it["abierta"] or (it.get("lanz") and time.time() - it["lanz"] > 20): it["lanz"] = None
+            # abiertas que no estan fijas: se agregan al final, con su icono
+            vistas = []
+            for c in cl:
+                if any(it["clave"] and it["clave"] in c for it in pf): continue
+                if c not in vistas: vistas.append(c)
+            extras = []
+            for c in vistas[:max(1, min(7, MAXN - len(pf)))]:
+                inst, _, cls = c.partition(".")
+                nom = (cls or inst).replace("-", " ").title(); ico_d = []; exe = None
+                d_ = desktop_de(inst, cls)
+                if d_: ico_d = [d_[0]]; nom = d_[1] or nom; exe = comando_de_exec(d_[2] if len(d_) > 2 else None)
+                extras.append(dict(nombre=nom, iconos=ico_d + [inst, cls, inst.replace("_", "-"), cls.replace(" ", "-")], cmd=None, exe=exe, clave=c, abierta=True, extra=True, esc=1.0, meta=1.0))
+            actual = [it["clave"] for it in self.items if it["extra"]]
+            if actual != [e["clave"] for e in extras]:
+                self.items = pf + extras; self.fijar_metas(); self.forma()
+            self.queue_draw(); return False
+
+        logos = {}
+        def logo(self, t=None):
+            g = _AC["gen"]                                   # si cambia el color, se vuelve a tenir
+            if self.logos.get("g") != g:
+                self.logos["g"] = g
+                try:
+                    from gi.repository import GdkPixbuf
+                    self.logos["x"] = imagen(GdkPixbuf.Pixbuf.new_from_file_at_size("/usr/share/umbra/logo-dock.png", 128, 128))
+                except Exception: self.logos["x"] = None
+            return self.logos["x"]
+        def dibujar(self, nombre, cr, x, y, t):
+            """iconos propios en estilo UMBRA (sin archivos): @menu = cuadricula de puntos, @control = barras con perillas"""
+            if nombre == "@menu":
+                g = t * 1.18; pb = self.logo()
+                if pb is not None:
+                    cr.save(); cr.translate(x - (g - t) / 2.0, y - (g - t) / 2.0); cr.scale(g / 128.0, g / 128.0)
+                    Gdk.cairo_set_source_pixbuf(cr, pb, 0, 0); cr.get_source().set_filter(cairo.FILTER_BEST); cr.paint(); cr.restore(); return
+            cr.save(); cr.translate(x, y)
+            r = t * 0.16
+            cr.new_sub_path(); cr.arc(r, r, r, math.pi, 1.5 * math.pi); cr.arc(t - r, r, r, 1.5 * math.pi, 2 * math.pi)
+            cr.arc(t - r, t - r, r, 0, 0.5 * math.pi); cr.arc(r, t - r, r, 0.5 * math.pi, math.pi); cr.close_path()
+            cr.set_source_rgba(*_ac("borde", 0.22)); cr.fill_preserve(); cr.set_source_rgba(*_ac("borde", 0.9)); cr.set_line_width(max(1.2, t * 0.04)); cr.stroke()
+            if nombre == "@menu":
+                for i in range(3):
+                    for j in range(3):
+                        cr.arc(t * (0.27 + 0.23 * i), t * (0.27 + 0.23 * j), t * 0.065, 0, 2 * math.pi)
+                        if i == 1 and j == 1: cr.set_source_rgba(*_ac("claro", 1))
+                        else: cr.set_source_rgba(0.918, 0.957, 1.0, 1)
+                        cr.fill()
+            else:
+                for k, (yy, kx) in enumerate(((0.30, 0.65), (0.50, 0.35), (0.70, 0.58))):
+                    cr.set_source_rgba(0.918, 0.957, 1.0, 0.9); cr.set_line_width(t * 0.05); cr.set_line_cap(1)
+                    cr.move_to(t * 0.24, t * yy); cr.line_to(t * 0.76, t * yy); cr.stroke()
+                    cr.arc(t * kx, t * yy, t * 0.085, 0, 2 * math.pi); cr.set_source_rgba(*_ac("claro", 1)); cr.fill()
+            cr.restore()
+
+        def on_draw(self, _w, cr):
+            cr.set_operator(cairo.OPERATOR_SOURCE)
+            if self.componiendo: cr.set_source_rgba(0, 0, 0, 0)
+            else: cr.set_source_rgb(0.04, 0.07, 0.19)
+            cr.paint(); cr.set_operator(cairo.OPERATOR_OVER)
+            bx, by, BW, BH = caja((WIN_W - self.bar_w) / 2.0, GAP_BOT, self.bar_w, BAR_H); r = 15.0 * min(1.4, ICON / 30.0)
+            cr.new_sub_path(); cr.arc(bx + r, by + r, r, math.pi, 1.5 * math.pi); cr.arc(bx + BW - r, by + r, r, 1.5 * math.pi, 2 * math.pi)
+            cr.arc(bx + BW - r, by + BH - r, r, 0, 0.5 * math.pi); cr.arc(bx + r, by + BH - r, r, 0.5 * math.pi, math.pi); cr.close_path()
+            cr.set_source_rgba(*_ac("fondo", OPACO / 100.0 if self.componiendo else 1.0)); cr.fill_preserve()
+            cr.set_source_rgba(*_ac("borde", 0.6 * min(1.0, OPACO / 60.0))); cr.set_line_width(1.3); cr.stroke()
+            for it, cx in zip(self.items, self.centros()):
+                px = ICON * it["esc"]; ahora = time.time()
+                rebote = abs(math.sin((ahora - it["lanz"]) * 5.5)) * 10 if it.get("lanz") else 0.0
+                cx += it.get("off", 0.0)
+                if it.get("arr"): cx = self.arr_x; px = ICON * 1.18; rebote = 8.0          # el que se arrastra: un poco mas grande y levantado
+                ix, iy, _a, _b = caja(cx - px / 2.0, GAP_BOT + (8 if DE_PIE else 10) + rebote, px, px)
+                if it["iconos"][0].startswith("@"): self.dibujar(it["iconos"][0], cr, ix, iy, px); pb = None
+                else: pb = self.icono(it)
+                if pb is None and not it["iconos"][0].startswith("@"):           # aun cargando: un cuadrito suave, sin trabar nada
+                    cr.set_source_rgba(*_ac("claro", 0.12)); cr.rectangle(ix + px * .18, iy + px * .1, px * .64, px * .64); cr.fill()
+                if pb is not None:
+                    cr.save(); cr.translate(ix, iy); cr.scale(px / 64.0, px / 64.0)
+                    Gdk.cairo_set_source_pixbuf(cr, pb, 0, 0); cr.get_source().set_filter(cairo.FILTER_BEST); cr.paint(); cr.restore()
+                if it["abierta"] or it.get("lanz"):
+                    al = 1.0 if it["abierta"] else .35 + .65 * abs(math.sin(ahora * 5.0)); dx, dy, _a, _b = caja(cx, GAP_BOT + (4.0 if DE_PIE else 4.5), 0, 0)
+                    cr.set_source_rgba(*_ac("claro", al)); cr.arc(dx, dy, 2.0 if it["abierta"] else 2.6, 0, 2 * math.pi); cr.fill()
+            return False
+
+    estado_lag = {"t": time.time(), "malos": 0}
+    def vigilar_lag():
+        ahora = time.time(); lag = ahora - estado_lag["t"] - 1.0; estado_lag["t"] = ahora
+        estado_lag["malos"] = estado_lag["malos"] + 1 if lag > .8 else max(0, estado_lag["malos"] - 1)
+        if estado_lag["malos"] >= 3 and not getattr(win, "sin_zoom", False):
+            win.sin_zoom = True; log("sistema lento (retraso %.1fs): zoom apagado" % lag)
+        return True
+    win = Dock(); win.show_all(); win.revisar(); win.forma()
+    def vigilar():
+        try:
+            a = win.get_screen().get_active_window()
+            full = bool(a and (a.get_state() & Gdk.WindowState.FULLSCREEN))
+        except Exception: full = False
+        if full and win.get_visible(): win.hide()
+        elif not full and not win.get_visible(): win.show(); win.mover()
+        return True
+    def mirar_estilo():                          # cambiaste algo en Ajustes: se vuelve a abrir solo con lo nuevo
+        if marca_estilo() == MARCA: return True
+        try: os.remove(PIDF)
+        except Exception: pass
+        os.execv(sys.executable, [sys.executable] + sys.argv)
+    GLib.timeout_add(400, mirar_estilo); GLib.timeout_add(700, vigilar); GLib.timeout_add_seconds(1, vigilar_lag)
+    GLib.timeout_add_seconds(3, lambda: (win.revisar(), True)[1])   # una consulta ligera cada 3 s para los puntitos
+    GLib.timeout_add_seconds(2, _acento_tick, win)      # los colores siguen al fondo de pantalla
+    try: open(PIDF, "w").write(str(os.getpid()))
+    except Exception: pass
+    def salir(*_):
+        try: os.remove(PIDF)
+        except Exception: pass
+        Gtk.main_quit(); return True
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, salir)
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, salir)
+    # guardian: si el bucle principal se atora >10 s, anota en que linea estaba y se reinicia solo
+    import faulthandler, threading
+    latido = {"t": time.time()}
+    GLib.timeout_add(500, lambda: (latido.__setitem__("t", time.time()), True)[1])
+    def guardian():
+        while True:
+            time.sleep(1)
+            if time.time() - latido["t"] > 10:
+                try:
+                    with open(LOGF, "a") as f:
+                        f.write("%s ATASCADO (sin respuesta %.0fs): volcado de pila\n" % (time.strftime("%H:%M:%S"), time.time() - latido["t"])); f.flush()
+                        faulthandler.dump_traceback(file=f, all_threads=True); f.flush()
+                except Exception: pass
+                r = int(os.environ.get("UMBRA_DOCK_REINICIOS", "0"))
+                if r >= 3: os._exit(1)                                  # no reiniciar en bucle
+                os.environ["UMBRA_DOCK_REINICIOS"] = str(r + 1)
+                try: os.remove(PIDF)
+                except Exception: pass
+                os.execv(sys.executable, [sys.executable] + sys.argv)
+    threading.Thread(target=guardian, daemon=True).start()
+    Gtk.main(); return 0
+
+if __name__ == "__main__":
+    try: sys.exit(main())
+    except Exception:
+        import traceback; log("fallo: " + traceback.format_exc()); sys.exit(1)

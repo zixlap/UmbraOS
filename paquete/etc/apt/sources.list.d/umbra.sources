@@ -1,0 +1,5 @@
+# Actualizaciones de UMBRA OS
+Types: deb
+URIs: https://zixlap.github.io/umbra-apt
+Suites: ./
+Signed-By: /usr/share/keyrings/umbra.gpg

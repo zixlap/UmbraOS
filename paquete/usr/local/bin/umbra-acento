@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+# Calcula el color dominante del fondo de pantalla y guarda la paleta de UMBRA girada a ese color en ~/.config/umbra/acento.conf
+# (la leen la pastilla de arriba y el dock). Fondos azules -> paleta UMBRA de siempre. Sin dependencias raras: GdkPixbuf (o PIL si no hay).
+# ~/.config/umbra/acento-auto con "0" desactiva la adaptacion (vuelve al azul UMBRA, o al color de ~/.config/umbra/acento-color si hay uno).
+import os, sys, math, colorsys, subprocess
+CONF_DIR = os.path.expanduser("~/.config/umbra"); CONF = os.path.join(CONF_DIR, "acento.conf")
+BASE = {"borde": "#2F6BFF", "claro": "#7DD3FC", "fondo": "#0B1330"}
+H_UMBRA = 223.0          # tono del azul electrico de UMBRA
+
+def xq(*a):
+    try: return subprocess.run(["xfconf-query", "-c", "xfce4-desktop"] + list(a), capture_output=True, text=True, timeout=4).stdout.strip()
+    except Exception: return ""
+
+def ordenar(props):
+    """primero la pantalla principal conectada, luego las demas; al final las rutas sin workspace (restos de Debian que no se ven)"""
+    try: x = subprocess.run(["xrandr", "--query"], capture_output=True, text=True, timeout=4).stdout.splitlines()
+    except Exception: x = []
+    con = sorted((l for l in x if " connected" in l), key=lambda l: " primary" not in l); con = ["/monitor%s/" % l.split()[0] for l in con]
+    def peso(p):
+        i = next((i for i, c in enumerate(con) if c in p), len(con)); return ("/workspace" not in p, i, "/workspace0/" not in p, p)
+    return sorted(props, key=peso)
+
+def fondo_actual():
+    props = ordenar([l.strip() for l in xq("-l").splitlines() if l.strip().endswith("/last-image")])
+    for p in props:
+        ruta = xq("-p", p)
+        estilo = xq("-p", p.rsplit("/", 1)[0] + "/image-style")
+        if estilo == "0": continue                       # sin imagen: solo un color
+        if ruta and os.path.isfile(ruta): return ruta
+    return None
+
+def pixeles(ruta, ancho=96, alto=54):
+    try:
+        import gi; gi.require_version("GdkPixbuf", "2.0"); from gi.repository import GdkPixbuf
+        pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(ruta, ancho, alto, False)
+        d = pb.get_pixels(); n = pb.get_n_channels(); rs = pb.get_rowstride()
+        return [(d[y * rs + x * n], d[y * rs + x * n + 1], d[y * rs + x * n + 2]) for y in range(pb.get_height()) for x in range(pb.get_width())]
+    except Exception:
+        from PIL import Image
+        im = Image.open(ruta).convert("RGB"); im.thumbnail((ancho, alto)); return list(im.getdata())
+
+def tono_dominante(px):
+    """Devuelve el tono (0-360) o None si la imagen es gris/oscura/muy variada."""
+    sx = sy = tot = 0.0
+    for r, g, b in px:
+        h, s, v = colorsys.rgb_to_hsv(r / 255.0, g / 255.0, b / 255.0); w = s * v * v
+        sx += w * math.cos(2 * math.pi * h); sy += w * math.sin(2 * math.pi * h); tot += w
+    if not px or tot / len(px) < 0.015: return None
+    if math.hypot(sx, sy) / tot < 0.22: return None
+    return (math.degrees(math.atan2(sy, sx)) + 360.0) % 360.0
+
+def es_gris(px):
+    """fondo sin color (grises, blanco y negro). Un gris con una pizca de azul tambien cuenta. Una imagen casi negra no."""
+    if not px: return False
+    luz = sum(max(p) for p in px); color = sum(max(p) - min(p) for p in px)
+    return luz / len(px) > 18 and color / luz < 0.24
+
+def girar(hexcol, delta):
+    r, g, b = (int(hexcol[i:i + 2], 16) / 255.0 for i in (1, 3, 5)); h, s, v = colorsys.rgb_to_hsv(r, g, b)
+    r, g, b = colorsys.hsv_to_rgb((h + delta / 360.0) % 1.0, s, v); return "#%02x%02x%02x" % (round(r * 255), round(g * 255), round(b * 255))
+
+def paleta(tono):
+    if tono is None: return dict(BASE)
+    d = (tono - H_UMBRA + 540.0) % 360.0 - 180.0         # diferencia con el azul UMBRA, de -180 a 180
+    if abs(d) <= 28: return dict(BASE)                   # ya es azul: se queda la paleta oficial
+    return {"borde": girar(BASE["borde"], d), "claro": girar(BASE["claro"], d + 24), "fondo": girar(BASE["fondo"], d)}   # el claro queda en el mismo tono del borde
+
+def leer_color():
+    try: return open(os.path.join(CONF_DIR, "acento-color")).read().strip()
+    except Exception: return ""
+
+def elegido():
+    """color puesto a mano en Ajustes (#RRGGBB en acento-color, con acento-auto = 0) -> (tono, saturacion); None si no hay"""
+    c = leer_color()
+    if len(c) != 7 or c[0] != "#": return None
+    try: h, s, v = colorsys.rgb_to_hsv(*(int(c[i:i + 2], 16) / 255.0 for i in (1, 3, 5)))
+    except ValueError: return None
+    if s < 0.15: return H_UMBRA, 0.10                        # gris: casi sin color
+    return h * 360.0, min(1.0, max(0.55, s * 1.15))
+
+def a_mano(tono, sat):
+    sys.path.insert(0, "/usr/local/lib/umbra"); from umbra_color import girar as g3
+    p = {}
+    for k, v in BASE.items(): p[k] = "#%02x%02x%02x" % tuple(round(c * 255) for c in g3(*(int(v[i:i + 2], 16) / 255.0 for i in (1, 3, 5)), tono, sat, 1.35 if k == "fondo" else 2.4))
+    return p
+
+NUEVO = "/usr/share/backgrounds/umbra/fondo.png"
+def mudanza():
+    """1.1: si el usuario tenia un fondo que ya no existe, pasa al nuevo; y cambia el logo viejo de la terminal si no lo habia editado"""
+    if os.path.isfile(NUEVO):
+        for p in xq("-l").splitlines():
+            p = p.strip()
+            if not p.endswith("/last-image"): continue
+            r = xq("-p", p)
+            if r.startswith(("/usr/share/umbra/fondos/", "/usr/share/backgrounds/umbra/")) and not os.path.isfile(r): xq("-p", p, "-s", NUEVO)
+    import hashlib
+    for n, viejo in (("umbra.txt", "bf77f5a4ff0eedbbdf976011269298ac4b92f1a158f706fe233f2643c83a9113"), ("config.jsonc", "c25cf31ec63d57c93d9233e87317b19e72239b1e749e4d188083de41f8f6d60a")):
+        a, b = os.path.expanduser("~/.config/fastfetch/" + n), "/usr/share/umbra/fastfetch/" + n
+        try:
+            if hashlib.sha256(open(a, "rb").read()).hexdigest() == viejo: d = open(b, "rb").read(); open(a, "wb").write(d)
+        except Exception: pass
+
+def main():
+    try: mudanza()
+    except Exception as e: print("umbra-acento: mudanza:", e, file=sys.stderr)
+    auto = True
+    try: auto = open(os.path.join(CONF_DIR, "acento-auto")).read().strip() != "0"
+    except Exception: pass
+    if not auto:                                             # venia de un tema y cambio el fondo: vuelve a seguir al fondo
+        try:
+            tema = open(os.path.join(CONF_DIR, "acento-tema")).read().strip(); f = fondo_actual()
+            if tema and f and f != tema:
+                for n, v in (("acento-tema", ""), ("acento-color", "auto"), ("acento-auto", "1")): open(os.path.join(CONF_DIR, n), "w").write(v + "\n")
+                auto = True
+        except Exception: pass
+    mano = None if auto else elegido()
+    ruta = fondo_actual() if auto else None
+    gris = False
+    try: px = pixeles(ruta) if ruta else []; gris = es_gris(px); tono = tono_dominante(px) if px and not gris else None
+    except Exception as e: print("umbra-acento:", e, file=sys.stderr); tono = None
+    p = paleta(tono); extra = ""
+    if mano:
+        try: p = a_mano(*mano); tono = mano[0]; extra = "APPS=1\nGIRO=%.1f\nSAT=%.2f\n" % mano
+        except Exception as e: print("umbra-acento: color a mano:", e, file=sys.stderr)
+    elif gris:
+        try: p = a_mano(H_UMBRA, 0.10); extra = "APPS=1\nGIRO=%.1f\nSAT=0.10\n" % H_UMBRA
+        except Exception as e: print("umbra-acento: gris:", e, file=sys.stderr)
+    elif tono is not None and p != BASE: extra = "APPS=1\nGIRO=%.1f\nSAT=0.90\n" % tono      # las apps siguen al fondo igual que el dock
+    texto = "".join("%s=%s\n" % (k.upper(), v) for k, v in p.items()) + "TONO=%s\n" % ("%.0f" % tono if tono is not None else "-") + extra
+    os.makedirs(CONF_DIR, exist_ok=True)
+    try: igual = open(CONF).read() == texto
+    except Exception: igual = False
+    if not igual: tmp = CONF + ".tmp"; open(tmp, "w").write(texto); os.replace(tmp, CONF)
+    try: subprocess.Popen(["umbra-carpetas"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)      # las carpetas tambien
+    except Exception: pass
+    if igual: return
+    print("umbra-acento:", ruta, "tono", tono, p)
+
+if __name__ == "__main__": main()

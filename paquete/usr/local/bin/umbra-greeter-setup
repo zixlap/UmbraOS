@@ -1,0 +1,7 @@
+#!/bin/sh
+# Se ejecuta al abrir el login: activa un compositor para que haya transparencias y esquinas redondeadas.
+timeout 3 python3 /usr/local/lib/umbra/fondo_login.py >/dev/null 2>&1      # pantalla azul noche mientras carga
+timeout 3 python3 -I /usr/local/lib/umbra/ultimo_usuario.py >/dev/null 2>&1   # primera vez: deja elegido al unico usuario
+timeout 6 python3 -I /usr/local/lib/umbra/color_login.py >/dev/null 2>&1      # el color del ultimo que entro
+command -v xcompmgr >/dev/null 2>&1 && xcompmgr >/dev/null 2>&1 &
+exit 0

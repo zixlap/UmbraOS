@@ -1,0 +1,430 @@
+#!/usr/bin/env python3
+# Tienda de aplicaciones UMBRA: lista curada sobre Flatpak/Flathub (instala en la cuenta del usuario, sin root).
+import os, re, sys, pty, fcntl, termios, struct, subprocess, threading, shutil
+import gi
+gi.require_version("Gtk", "3.0"); gi.require_version("Gdk", "3.0")
+from gi.repository import Gtk, Gdk, GLib, GdkPixbuf
+
+import sys as _sy; _sy.path.insert(0, "/usr/local/lib/umbra")
+try: from umbra_color import tinta, color3
+except Exception:                                  # sin el modulo de color: azul UMBRA de siempre
+    def tinta(p, css): p.load_from_data(css if isinstance(css, bytes) else css.encode())
+    def color3(c): return tuple(c)
+GLib.set_prgname("umbra-tienda"); Gtk.Window.set_default_icon_name("umbra-tienda")
+# ---- logos de las apps: primero el icono oficial que publica Flathub (appstream), luego el del tema de iconos ----
+ALIAS = {"com.brave.Browser": ["brave-browser", "brave"], "org.chromium.Chromium": ["chromium", "chromium-browser"],
+ "org.mozilla.Thunderbird": ["thunderbird"], "com.spotify.Client": ["spotify", "spotify-client"], "org.videolan.VLC": ["vlc"],
+ "com.obsproject.Studio": ["obs"], "org.audacityteam.Audacity": ["audacity"], "fr.handbrake.ghb": ["handbrake"],
+ "org.qbittorrent.qBittorrent": ["qbittorrent"], "com.rtosta.zapzap": ["zapzap", "whatsapp"], "com.discordapp.Discord": ["discord"],
+ "org.telegram.desktop": ["telegram", "telegram-desktop"], "org.signal.Signal": ["signal-desktop", "signal"], "com.valvesoftware.Steam": ["steam"],
+ "com.heroicgameslauncher.hgl": ["heroic"], "net.lutris.Lutris": ["lutris"], "net.davidotek.pupgui2": ["protonup-qt"],
+ "com.usebottles.bottles": ["bottles"], "org.prismlauncher.PrismLauncher": ["prismlauncher"], "org.libretro.RetroArch": ["retroarch"],
+ "net.supertuxkart.SuperTuxKart": ["supertuxkart"], "com.play0ad.zeroad": ["0ad"], "org.kicad.KiCad": ["kicad"],
+ "io.github.ra3xdh.qucs_s": ["qucs-s", "qucs"], "org.librepcb.LibrePCB": ["librepcb"], "cc.arduino.IDE2": ["arduino", "arduino-ide"],
+ "org.freecad.FreeCAD": ["freecad"], "com.vscodium.codium": ["vscodium", "codium"], "com.github.tchx84.Flatseal": ["flatseal"],
+ "org.gimp.GIMP": ["gimp"], "org.inkscape.Inkscape": ["inkscape"], "org.kde.krita": ["krita"], "org.blender.Blender": ["blender"],
+ "org.kde.kdenlive": ["kdenlive"], "org.libreoffice.LibreOffice": ["libreoffice-startcenter", "libreoffice-main"],
+ "org.onlyoffice.desktopeditors": ["onlyoffice-desktopeditors", "onlyoffice"], "com.bitwarden.desktop": ["bitwarden"]}
+APPSTREAM = [os.path.expanduser("~/.local/share/flatpak/appstream/flathub/x86_64/active/icons"), "/var/lib/flatpak/appstream/flathub/x86_64/active/icons"]
+def logo_app(aid, px=52):
+    for base in APPSTREAM:
+        for tam in ("128x128", "64x64"):
+            f = os.path.join(base, tam, aid + ".png")
+            if os.path.exists(f):
+                try: return GdkPixbuf.Pixbuf.new_from_file_at_scale(f, px, px, True)
+                except Exception: pass
+    tema = Gtk.IconTheme.get_default()
+    for n in [aid] + ALIAS.get(aid, []):
+        try:
+            if tema.has_icon(n): return tema.load_icon(n, px, Gtk.IconLookupFlags.FORCE_SIZE)
+        except Exception: pass
+    return None
+def insignia(aid, nombre, cat):
+    pb = logo_app(aid)
+    if pb is not None:
+        im = Gtk.Image.new_from_pixbuf(pb); im.set_size_request(52, 52); im.es_logo = True; return im
+    ins = Gtk.Label(label=nombre[0].upper()); ins.get_style_context().add_class("insignia")
+    p = Gtk.CssProvider(); p.load_from_data(("label { background-color: %s; }" % COLORES.get(cat, "#2F6BFF")).encode())
+    ins.get_style_context().add_provider(p, Gtk.STYLE_PROVIDER_PRIORITY_USER + 1); ins.es_logo = False; return ins
+
+REMOTE_URL = "https://dl.flathub.org/repo/flathub.flatpakrepo"
+LOGO = "/usr/share/umbra/umbra-logo-celeste.png"
+PESADA = "Usa bastante RAM"
+ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07|\r")
+# (id flathub, nombre, descripcion, categoria, pesada)
+CATALOGO = [
+ ("com.brave.Browser", "Brave", "Navegador rápido con bloqueo de anuncios integrado.", "Navegadores", True),
+ ("org.chromium.Chromium", "Chromium", "Navegador de código abierto base de Chrome.", "Navegadores", True),
+ ("org.mozilla.Thunderbird", "Thunderbird", "Correo electrónico completo y ordenado.", "Mensajería", False),
+ ("com.spotify.Client", "Spotify", "Música y podcasts en streaming.", "Música y video", True),
+ ("org.videolan.VLC", "VLC", "Reproduce casi cualquier video o audio.", "Música y video", False),
+ ("com.obsproject.Studio", "OBS Studio", "Graba tu pantalla y haz transmisiones en vivo.", "Música y video", False),
+ ("org.audacityteam.Audacity", "Audacity", "Edita y graba audio.", "Música y video", False),
+ ("fr.handbrake.ghb", "HandBrake", "Convierte y comprime videos.", "Música y video", False),
+ ("org.qbittorrent.qBittorrent", "qBittorrent", "Descargas por torrent, ligero y sin anuncios.", "Música y video", False),
+ ("com.rtosta.zapzap", "WhatsApp (ZapZap)", "WhatsApp de escritorio (cliente no oficial; no existe uno oficial para Linux).", "Mensajería", True),
+ ("com.discordapp.Discord", "Discord", "Chat de voz y texto para comunidades y gamers.", "Mensajería", True),
+ ("org.telegram.desktop", "Telegram", "Mensajería rápida y ligera.", "Mensajería", False),
+ ("org.signal.Signal", "Signal", "Mensajería privada y cifrada.", "Mensajería", True),
+ ("org.vinegarhq.Sober", "Sober (Roblox)", "Para jugar Roblox en Linux. Cliente no oficial; entras con tu misma cuenta.", "Juegos", True),
+ ("com.valvesoftware.Steam", "Steam", "La tienda de juegos más grande para PC.", "Juegos", True),
+ ("com.heroicgameslauncher.hgl", "Heroic", "Tus juegos de Epic Games, GOG y Amazon.", "Juegos", False),
+ ("net.lutris.Lutris", "Lutris", "Organiza juegos de varias plataformas en un solo lugar.", "Juegos", False),
+ ("net.davidotek.pupgui2", "ProtonUp-Qt", "Instala versiones de Proton para que corran más juegos de Windows.", "Juegos", False),
+ ("com.usebottles.bottles", "Bottles", "Abre programas de Windows (.exe y .msi) con Wine, cada uno en su propia caja. Sirve para LTspice, Proteus y otros.", "Apps de Windows", False),
+ ("org.prismlauncher.PrismLauncher", "Prism Launcher", "Para jugar Minecraft Java con mods y varias instancias. Necesitas tu cuenta de Minecraft.", "Juegos", False),
+ ("org.libretro.RetroArch", "RetroArch", "Emuladores de consolas clásicas en un solo programa.", "Juegos", False),
+ ("net.supertuxkart.SuperTuxKart", "SuperTuxKart", "Carreras de karts divertidas y gratis.", "Juegos", False),
+ ("com.play0ad.zeroad", "0 A.D.", "Juego de estrategia histórica en tiempo real.", "Juegos", True),
+ ("org.kicad.KiCad", "KiCad", "Diseña circuitos y placas electrónicas (PCB).", "Electrónica", True),
+ ("io.github.ra3xdh.qucs_s", "Qucs-S", "Simula circuitos electrónicos (con motor ngspice).", "Electrónica", False),
+ ("org.librepcb.LibrePCB", "LibrePCB", "Diseña placas PCB de forma sencilla.", "Electrónica", False),
+ ("cc.arduino.IDE2", "Arduino IDE", "Programa placas Arduino.", "Electrónica", True),
+ ("org.freecad.FreeCAD", "FreeCAD", "Diseño 3D paramétrico para piezas y cajas.", "Electrónica", True),
+ ("com.vscodium.codium", "VSCodium", "Editor de código (VS Code sin telemetría).", "Desarrollo", True),
+ ("com.github.tchx84.Flatseal", "Flatseal", "Revisa y ajusta los permisos de tus apps de la tienda.", "Desarrollo", False),
+ ("org.gimp.GIMP", "GIMP", "Edición de imágenes avanzada.", "Gráficos y oficina", False),
+ ("org.inkscape.Inkscape", "Inkscape", "Dibujo vectorial (logos, iconos, carteles).", "Gráficos y oficina", False),
+ ("org.kde.krita", "Krita", "Pintura digital y dibujo.", "Gráficos y oficina", False),
+ ("org.blender.Blender", "Blender", "Modelado 3D, animación y render.", "Gráficos y oficina", True),
+ ("org.kde.kdenlive", "Kdenlive", "Editor de video.", "Gráficos y oficina", True),
+ ("org.libreoffice.LibreOffice", "LibreOffice", "Oficina completa: textos, hojas de cálculo y presentaciones.", "Gráficos y oficina", True),
+ ("org.onlyoffice.desktopeditors", "OnlyOffice", "Oficina compatible con Word, Excel y PowerPoint.", "Gráficos y oficina", True),
+ ("com.bitwarden.desktop", "Bitwarden", "Administrador de contraseñas.", "Gráficos y oficina", False),
+]
+CATS = ["Todo"] + sorted({c[3] for c in CATALOGO})
+COLORES = {"Navegadores": "#2F6BFF", "Música y video": "#7C4DFF", "Mensajería": "#00A6A6", "Juegos": "#E5484D",
+           "Desarrollo": "#F59E0B", "Electrónica": "#06B6D4", "Gráficos y oficina": "#10B981"}
+
+CSS = b"""
+window#umbra-tienda { background-color: #0B1330; }
+#lateral { background-color: #0a1128; border-right: 1px solid #1d2f6b; }
+.cat { background: transparent; border: none; border-radius: 10px; color: #EAF4FF; padding: 10px 14px; box-shadow: none; }
+.cat:hover { background: #14214d; }
+.cat.activa { background: #2F6BFF; color: #FFFFFF; }
+.cat.descargas { color: #7DD3FC; }
+.cat.descargas.activa { color: #FFFFFF; }
+.cat.hay { background: #14214d; border: 1px solid #2F6BFF; }
+.cat.hay.activa { background: #2F6BFF; }
+.titulo { color: #EAF4FF; font-size: 20px; font-weight: bold; }
+.h2 { color: #EAF4FF; font-size: 18px; font-weight: bold; }
+.sub { color: #7DD3FC; font-size: 12px; }
+entry { background: #14214d; color: #EAF4FF; border: 1px solid #1d2f6b; border-radius: 12px; padding: 8px 12px; caret-color: #7DD3FC; }
+entry:focus { border-color: #2F6BFF; }
+list, row { background: transparent; color: #EAF4FF; }
+row { border-radius: 14px; padding: 8px 10px; margin: 3px 0; background: #101a3d; }
+row label.nombre { font-weight: bold; font-size: 14px; color: #EAF4FF; }
+row label.desc { color: #9fb4d9; font-size: 12px; }
+.pesada { color: #FFB454; font-size: 11px; }
+.insignia { border-radius: 14px; color: #FFFFFF; font-size: 22px; font-weight: bold; min-width: 52px; min-height: 52px; }
+button.accion { background: #2F6BFF; color: #FFFFFF; border: none; border-radius: 14px; padding: 7px 18px; box-shadow: none; }
+button.accion:hover { background: #4d83ff; }
+button.accion.quitar { background: #14214d; color: #EAF4FF; border: 1px solid #2F6BFF; }
+button.accion.ocupado { background: #14214d; color: #7DD3FC; }
+.estado { color: #7DD3FC; font-size: 12px; }
+.pct { color: #EAF4FF; font-size: 15px; font-weight: bold; }
+.ok { color: #6EE7B7; font-size: 12px; }
+.mal { color: #FF8A8A; font-size: 12px; }
+progressbar trough { background: #14214d; border-radius: 8px; min-height: 10px; border: none; }
+progressbar progress { background: linear-gradient(to right, #2F6BFF, #7DD3FC); border-radius: 8px; min-height: 10px; border: none; }
+scrollbar slider { background: #2F6BFF; border-radius: 6px; min-width: 6px; }
+scrollbar trough { background: transparent; }
+"""
+
+def fp(*args, timeout=None):
+    return subprocess.run(["flatpak"] + list(args), capture_output=True, text=True, timeout=timeout)
+
+def nombre_de(aid):
+    for a in CATALOGO:
+        if a[0] == aid: return a[1]
+    return aid
+
+class Descarga:
+    """Una instalacion en curso (o terminada) y sus widgets en la pagina Descargas."""
+    def __init__(self, aid):
+        self.aid = aid; self.nombre = nombre_de(aid); self.frac = 0.0; self.paso = (1, 1)
+        self.estado = "Preparando..."; self.fin = None; self.proc = None; self.cancelada = False
+        self.fila = Gtk.ListBoxRow()
+        bx = Gtk.Box(spacing=14, margin=6); self.fila.add(bx)
+        cat = [a[3] for a in CATALOGO if a[0] == aid]
+        ins = insignia(aid, self.nombre, cat[0] if cat else ""); bx.pack_start(ins, False, False, 0)
+        col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5); bx.pack_start(col, True, True, 0)
+        n = Gtk.Label(label=self.nombre, xalign=0); n.get_style_context().add_class("nombre"); col.pack_start(n, False, False, 0)
+        self.barra = Gtk.ProgressBar(); self.barra.set_valign(Gtk.Align.CENTER); col.pack_start(self.barra, False, False, 0)
+        self.txt = Gtk.Label(label=self.estado, xalign=0); self.txt.get_style_context().add_class("estado")
+        self.txt.set_line_wrap(True); self.txt.set_line_wrap_mode(2); self.txt.set_max_width_chars(60); self.txt.set_selectable(True); col.pack_start(self.txt, False, False, 0)
+        self.pct = Gtk.Label(label="0%"); self.pct.get_style_context().add_class("pct"); self.pct.set_size_request(54, -1); bx.pack_start(self.pct, False, False, 0)
+        self.boton = Gtk.Button(label="Cancelar"); self.boton.get_style_context().add_class("accion"); self.boton.get_style_context().add_class("quitar")
+        self.boton.set_valign(Gtk.Align.CENTER); bx.pack_end(self.boton, False, False, 0)
+        self.fila.show_all()
+
+    def pintar(self):
+        self.barra.set_fraction(max(0.0, min(1.0, self.frac)))
+        self.pct.set_text("%d%%" % int(self.frac * 100))
+        ctx = self.txt.get_style_context()
+        for k in ("ok", "mal", "estado"): ctx.remove_class(k)
+        ctx.add_class({"ok": "ok", "mal": "mal"}.get(self.fin, "estado")); self.txt.set_text(self.estado)
+
+class Tienda(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="Tienda UMBRA")
+        self.set_name("umbra-tienda"); self.set_default_size(1000, 660); self.set_position(Gtk.WindowPosition.CENTER)
+        css = Gtk.CssProvider(); tinta(css, CSS)
+        Gtk.StyleContext.add_provider_for_screen(self.get_screen(), css, Gtk.STYLE_PROVIDER_PRIORITY_USER)
+        self.cat = "Todo"; self.q = ""; self.disponibles = None; self.instaladas = set(); self.filas = {}; self.descargas = {}
+        caja = Gtk.Box(); self.add(caja)
+
+        lat = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, margin=14); lat.set_name("lateral"); lat.set_size_request(220, -1)
+        cab = Gtk.Box(spacing=10, margin_bottom=14)
+        try:
+            pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(LOGO, 44, 44, True); cab.pack_start(Gtk.Image.new_from_pixbuf(pb), False, False, 0)
+        except Exception: pass
+        t = Gtk.Label(label="Tienda\nUMBRA", xalign=0); t.get_style_context().add_class("titulo"); cab.pack_start(t, False, False, 0)
+        lat.pack_start(cab, False, False, 0)
+        self.botones = {}
+        for c in CATS:
+            b = Gtk.Button(label=c); b.set_halign(Gtk.Align.FILL); b.get_child().set_xalign(0)
+            b.set_relief(Gtk.ReliefStyle.NONE); b.get_style_context().add_class("cat")
+            b.connect("clicked", self.on_cat, c); lat.pack_start(b, False, False, 0); self.botones[c] = b
+        lat.pack_start(Gtk.Separator(margin_top=8, margin_bottom=8), False, False, 0)
+        self.bdesc = Gtk.Button(label="\u2b07  Descargas"); self.bdesc.set_halign(Gtk.Align.FILL); self.bdesc.get_child().set_xalign(0)
+        self.bdesc.set_relief(Gtk.ReliefStyle.NONE)
+        for k in ("cat", "descargas"): self.bdesc.get_style_context().add_class(k)
+        self.bdesc.connect("clicked", lambda *_: self.ir("descargas")); lat.pack_start(self.bdesc, False, False, 0)
+        caja.pack_start(lat, False, False, 0)
+
+        self.pila = Gtk.Stack(); self.pila.set_transition_type(Gtk.StackTransitionType.CROSSFADE); self.pila.set_transition_duration(120)
+        caja.pack_start(self.pila, True, True, 0)
+
+        # ---- pagina catalogo ----
+        der = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin=18)
+        self.entry = Gtk.SearchEntry(); self.entry.set_placeholder_text("Buscar aplicaciones...")
+        self.entry.connect("search-changed", self.on_search); der.pack_start(self.entry, False, False, 0)
+        self.estado = Gtk.Label(label="", xalign=0); self.estado.get_style_context().add_class("estado"); der.pack_start(self.estado, False, False, 0)
+        self.lista = Gtk.ListBox(); self.lista.set_selection_mode(Gtk.SelectionMode.NONE); self.lista.set_filter_func(self.filtro)
+        sw = Gtk.ScrolledWindow(); sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC); sw.add(self.lista)
+        der.pack_start(sw, True, True, 0)
+        for app in CATALOGO: self.agregar(app)
+        self.pie = Gtk.Label(label="Las apps se instalan solo para tu usuario, desde Flathub. Las marcadas consumen más memoria.", xalign=0)
+        self.pie.get_style_context().add_class("sub"); der.pack_start(self.pie, False, False, 0)
+        self.pila.add_named(der, "catalogo")
+
+        # ---- pagina descargas ----
+        dd = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin=18)
+        h = Gtk.Label(label="Descargas", xalign=0); h.get_style_context().add_class("h2"); dd.pack_start(h, False, False, 0)
+        self.vacio = Gtk.Label(label="No hay descargas por ahora.\nElige una app del catálogo y pulsa Instalar.", xalign=0)
+        self.vacio.get_style_context().add_class("sub"); dd.pack_start(self.vacio, False, False, 0)
+        self.ldesc = Gtk.ListBox(); self.ldesc.set_selection_mode(Gtk.SelectionMode.NONE)
+        sw2 = Gtk.ScrolledWindow(); sw2.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC); sw2.add(self.ldesc)
+        dd.pack_start(sw2, True, True, 0)
+        self.limpiar = Gtk.Button(label="Limpiar terminadas"); self.limpiar.get_style_context().add_class("accion"); self.limpiar.get_style_context().add_class("quitar")
+        self.limpiar.set_halign(Gtk.Align.END); self.limpiar.connect("clicked", self.on_limpiar); dd.pack_start(self.limpiar, False, False, 0)
+        self.pila.add_named(dd, "descargas")
+
+        self.connect("destroy", self.on_destroy); self.marcar_cat(); self.show_all(); self.actualizar_descargas()
+        threading.Thread(target=self.preparar, daemon=True).start()
+
+    def on_destroy(self, *_):
+        for d in self.descargas.values():
+            if d.fin is None and d.proc:
+                try: d.proc.terminate()
+                except Exception: pass
+        Gtk.main_quit()
+
+    def ir(self, pagina):
+        self.pila.set_visible_child_name(pagina)
+        if pagina == "descargas":
+            for b in self.botones.values(): b.get_style_context().remove_class("activa")
+            self.bdesc.get_style_context().add_class("activa")
+        else: self.bdesc.get_style_context().remove_class("activa"); self.marcar_cat()
+
+    def agregar(self, app):
+        aid, nombre, desc, cat, pesada = app
+        r = Gtk.ListBoxRow(); r.app = app
+        bx = Gtk.Box(spacing=14, margin=4)
+        ins = insignia(aid, nombre, cat); bx.pack_start(ins, False, False, 0)
+        tx = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        n = Gtk.Label(label=nombre, xalign=0); n.get_style_context().add_class("nombre")
+        d = Gtk.Label(label=desc, xalign=0); d.get_style_context().add_class("desc"); d.set_line_wrap(True); d.set_max_width_chars(60)
+        tx.pack_start(n, False, False, 0); tx.pack_start(d, False, False, 0)
+        if pesada:
+            w = Gtk.Label(label="\u26a0 " + PESADA, xalign=0); w.get_style_context().add_class("pesada"); tx.pack_start(w, False, False, 0)
+        bx.pack_start(tx, True, True, 0)
+        b = Gtk.Button(label="Instalar"); b.get_style_context().add_class("accion"); b.set_valign(Gtk.Align.CENTER)
+        b.connect("clicked", self.on_accion, aid); bx.pack_end(b, False, False, 0)
+        r.add(bx); r.boton = b; r.ins = ins; r.bx = bx; self.filas[aid] = r; self.lista.add(r)
+
+    # ---------- filtros ----------
+    def filtro(self, row):
+        aid, nombre, desc, cat, _ = row.app
+        if self.disponibles is not None and aid not in self.disponibles: return False
+        if self.cat != "Todo" and cat != self.cat: return False
+        q = self.q.lower()
+        return (not q) or q in nombre.lower() or q in desc.lower()
+    def on_cat(self, b, c): self.cat = c; self.ir("catalogo"); self.lista.invalidate_filter()
+    def marcar_cat(self):
+        for c, b in self.botones.items():
+            ctx = b.get_style_context(); (ctx.add_class if c == self.cat else ctx.remove_class)("activa")
+    def on_search(self, e):
+        self.q = e.get_text().strip(); self.ir("catalogo"); self.lista.invalidate_filter()
+
+    # ---------- flatpak ----------
+    def decir(self, txt): GLib.idle_add(self.estado.set_text, txt)
+    def preparar(self):
+        if not shutil.which("flatpak"): self.decir("Falta Flatpak en el sistema."); return
+        self.decir("Preparando la tienda...")
+        try:
+            r = fp("remotes", "--user", "--columns=name")
+            if "flathub" not in r.stdout.split():
+                fp("remote-add", "--user", "--if-not-exists", "flathub", REMOTE_URL, timeout=60)
+            self.refrescar()
+            self.logos_al_dia()
+            try:   # esconde lo que ya no exista en Flathub (si hay conexion)
+                r = fp("remote-ls", "--user", "--app", "--columns=application", "flathub", timeout=180)
+                ids = set(x.strip() for x in r.stdout.splitlines() if x.strip())
+                if ids:
+                    self.disponibles = ids; GLib.idle_add(self.lista.invalidate_filter)
+            except Exception: pass
+            self.decir("")
+        except Exception:
+            self.decir("Sin conexión a internet: puedes ver el catálogo, pero para instalar conéctate primero.")
+    def logos_al_dia(self):
+        """baja (una vez por semana, en segundo plano) los iconos oficiales de Flathub y los pone en la lista"""
+        import time
+        d = APPSTREAM[0]
+        try: viejo = (not os.path.isdir(d)) or time.time() - os.path.getmtime(d) > 7 * 86400
+        except Exception: viejo = True
+        if viejo:
+            try: fp("update", "--user", "--appstream", "flathub", timeout=300)
+            except Exception: pass
+        GLib.idle_add(self.poner_logos)
+    def poner_logos(self):
+        for aid, r in self.filas.items():
+            ins = getattr(r, "ins", None)
+            if ins is None or getattr(ins, "es_logo", False): continue
+            pb = logo_app(aid)
+            if pb is None: continue
+            im = Gtk.Image.new_from_pixbuf(pb); im.set_size_request(52, 52); im.es_logo = True
+            r.bx.remove(ins); r.bx.pack_start(im, False, False, 0); r.bx.reorder_child(im, 0); im.show(); r.ins = im
+        return False
+    def refrescar(self):
+        r = fp("list", "--user", "--app", "--columns=application")
+        self.instaladas = set(x.strip() for x in r.stdout.splitlines() if x.strip() and x.strip() != "Application ID")
+        GLib.idle_add(self.pintar)
+    def pintar(self):
+        for aid, r in self.filas.items():
+            b = r.boton; ctx = b.get_style_context(); ctx.remove_class("ocupado")
+            d = self.descargas.get(aid)
+            if d and d.fin is None: b.set_label("Instalando %d%%" % int(d.frac * 100)); ctx.add_class("ocupado"); b.set_sensitive(False)
+            elif aid in self.instaladas: b.set_label("Abrir"); b.set_sensitive(True)
+            else: b.set_label("Instalar"); b.set_sensitive(True)
+        return False
+    def actualizar_descargas(self):
+        activas = [d for d in self.descargas.values() if d.fin is None]
+        self.vacio.set_visible(not self.descargas)
+        self.bdesc.set_label("\u2b07  Descargas" + (" (%d)" % len(activas) if activas else ""))
+        (self.bdesc.get_style_context().add_class if activas else self.bdesc.get_style_context().remove_class)("hay")
+        self.limpiar.set_visible(any(d.fin is not None for d in self.descargas.values()))
+        return False
+
+    def on_accion(self, b, aid):
+        if aid in self.instaladas:
+            try: subprocess.Popen(["flatpak", "run", aid], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except Exception as ex: self.decir("No se pudo abrir: %s" % ex)
+            return
+        if aid in self.descargas and self.descargas[aid].fin is None: return
+        old = self.descargas.pop(aid, None)
+        if old: self.ldesc.remove(old.fila)
+        d = Descarga(aid); self.descargas[aid] = d
+        d.boton.connect("clicked", lambda *_: self.cancelar(d))
+        self.ldesc.prepend(d.fila); d.pintar(); self.pintar(); self.actualizar_descargas()
+        self.ir("descargas")
+        threading.Thread(target=self.instalar, args=(d,), daemon=True).start()
+
+    def cancelar(self, d):
+        if d.fin is None and d.proc:
+            d.cancelada = True
+            try: d.proc.terminate()
+            except Exception: pass
+
+    def on_limpiar(self, *_):
+        for aid in [a for a, d in self.descargas.items() if d.fin is not None]:
+            self.ldesc.remove(self.descargas.pop(aid).fila)
+        self.actualizar_descargas()
+
+    def progreso(self, d, texto):
+        cambio = False
+        for m in re.finditer(r"(?:Installing|Updating)\D{0,3}(\d+)/(\d+)", texto):
+            d.paso = (int(m.group(1)), int(m.group(2))); cambio = True
+        pcts = re.findall(r"(\d{1,3})%", texto)
+        if pcts:
+            p = min(100, int(pcts[-1])); i, n = d.paso
+            d.frac = max(d.frac, ((i - 1) + p / 100.0) / max(n, 1)); cambio = True
+        if cambio:
+            i, n = d.paso
+            d.estado = ("Descargando e instalando (parte %d de %d)..." % (i, n)) if n > 1 else "Descargando e instalando..."
+            GLib.idle_add(self.refrescar_fila, d)
+
+    def refrescar_fila(self, d):
+        d.pintar(); self.pintar(); return False
+
+    def instalar(self, d):
+        aid = d.aid; cola = ""
+        try:
+            env = dict(os.environ, LC_ALL="C", TERM="xterm-256color")
+            maestro, esclavo = pty.openpty()
+            fcntl.ioctl(esclavo, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 140, 0, 0))   # asi flatpak dibuja su progreso
+            d.proc = subprocess.Popen(["flatpak", "install", "--user", "-y", "--noninteractive", "flathub", aid],
+                                      stdin=subprocess.DEVNULL, stdout=esclavo, stderr=esclavo, env=env, close_fds=True)
+            os.close(esclavo)
+            while True:
+                try: datos = os.read(maestro, 4096)
+                except OSError: break
+                if not datos: break
+                txt = ANSI.sub("\n", datos.decode("utf-8", "ignore")); cola = (cola + txt)[-600:]
+                self.progreso(d, txt)
+            d.proc.wait(); os.close(maestro)
+            rc = d.proc.returncode
+        except Exception as ex:
+            rc = 1; cola = str(ex)
+        if d.cancelada: d.fin, d.estado = "mal", "Cancelada."
+        elif rc == 0: d.fin, d.estado, d.frac = "ok", "Instalada. Ya la tienes en el menú de aplicaciones.", 1.0
+        else:
+            lineas = [l.strip() for l in cola.splitlines() if l.strip()]
+            err = next((l for l in reversed(lineas) if l.lower().startswith("error")), lineas[-1] if lineas else "error desconocido")
+            d.fin, d.estado = "mal", self.explicar(err, cola)
+        GLib.idle_add(self.terminar, d)
+        self.refrescar()
+
+    def explicar(self, err, cola):
+        t = (err + " " + cola)
+        m = re.search(r"requires ([\d.,]+ \w+) free space, but only ([\d.,]+ \w+) available", t) or \
+            re.search(r"requiere ([\d.,]+ \w+) de espacio libre, pero solo hay ([\d.,]+ \w+) disponible", t) or \
+            re.search(r"([\d.,]+ \w+) (?:free space|de espacio libre).{0,40}?([\d.,]+ \w+) (?:available|disponible)", t)
+        if "free space" in t or "espacio libre" in t or "No space left" in t or "No queda espacio" in t:
+            det = (" Necesita %s y solo hay %s libres." % (m.group(1), m.group(2))) if m else ""
+            vivo = os.path.exists("/run/live") or "boot=live" in open("/proc/cmdline").read()
+            extra = " Estás en el modo de prueba (live): instala UMBRA en el disco para poder instalar apps grandes." if vivo else " Libera espacio en el disco e inténtalo de nuevo."
+            return "No hay espacio suficiente." + det + extra
+        if re.search(r"Could not resolve|resolver|Network is unreachable|red es inaccesible|Connection (refused|timed out)|Timeout|timed out|No such host", t, re.I):
+            return "No hay conexión con Flathub. Revisa tu internet e inténtalo otra vez."
+        return "No se pudo instalar: %s" % err
+
+    def terminar(self, d):
+        d.pintar(); d.boton.set_label("Abrir" if d.fin == "ok" else "Reintentar")
+        d.boton.set_sensitive(True)
+        d.boton = self._rebote(d); self.pintar(); self.actualizar_descargas(); return False
+
+    def _rebote(self, d):
+        b = d.boton; nuevo = Gtk.Button(label=b.get_label()); nuevo.set_valign(Gtk.Align.CENTER)
+        for k in ("accion",): nuevo.get_style_context().add_class(k)
+        if d.fin != "ok": nuevo.get_style_context().add_class("quitar")
+        padre = b.get_parent(); padre.remove(b); padre.pack_end(nuevo, False, False, 0); nuevo.show()
+        nuevo.connect("clicked", lambda *_: self.on_accion(None, d.aid))
+        return nuevo
+
+if __name__ == "__main__":
+    _t = Tienda()
+    if "--buscar" in sys.argv[1:-1]:                # umbra-tienda --buscar Bottles (lo usa el aviso de los .exe)
+        _t.entry.set_text(sys.argv[sys.argv.index("--buscar") + 1])
+    Gtk.main()

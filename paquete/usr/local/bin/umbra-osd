@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+# OSD de volumen y brillo de UMBRA OS: pastilla animada azul y blanco crema.
+import os, re, glob, math, subprocess, time
+import gi
+gi.require_version("Gtk", "3.0"); gi.require_version("Gdk", "3.0")
+from gi.repository import Gtk, Gdk, GLib
+
+import sys as _sy; _sy.path.insert(0, "/usr/local/lib/umbra")
+try: from umbra_color import tinta, color3
+except Exception:                                  # sin el modulo de color: azul UMBRA de siempre
+    def tinta(p, css): p.load_from_data(css if isinstance(css, bytes) else css.encode())
+    def color3(c): return tuple(c)
+import cairo
+
+W, H = 340, 72
+AZUL = (47/255, 107/255, 1.0); CREMA = (234/255, 244/255, 1.0); NOCHE = (11/255, 19/255, 48/255); CELESTE = (125/255, 211/255, 252/255)
+_BASE = (AZUL, NOCHE, CELESTE)
+
+def parse_vol(txt):
+    m = re.findall(r"(\d+)%", txt or "")
+    return int(m[0]) if m else None
+
+def parse_mute(txt): return "yes" in (txt or "").lower() or "sí" in (txt or "").lower()
+
+def pactl(*a):
+    try: return subprocess.run(["pactl", *a], capture_output=True, text=True, timeout=2, env=dict(os.environ, LC_ALL="C")).stdout
+    except Exception: return ""
+
+def leer_audio():
+    v = parse_vol(pactl("get-sink-volume", "@DEFAULT_SINK@"))
+    if v is None: return None
+    return v, parse_mute(pactl("get-sink-mute", "@DEFAULT_SINK@"))
+
+def leer_brillo():
+    for d in glob.glob("/sys/class/backlight/*"):
+        try: return int(open(d + "/brightness").read()) / max(1, int(open(d + "/max_brightness").read()))
+        except Exception: continue
+    return None
+
+class OSD(Gtk.Window):
+    def __init__(self):
+        super().__init__(type=Gtk.WindowType.POPUP)
+        self.set_app_paintable(True); self.set_decorated(False); self.set_keep_above(True)
+        self.set_accept_focus(False); self.set_skip_taskbar_hint(True); self.set_default_size(W, H); self.set_resizable(False)
+        scr = self.get_screen(); vis = scr.get_rgba_visual()
+        self.comp = bool(vis and scr.is_composited())
+        if vis: self.set_visual(vis)
+        self.area = Gtk.DrawingArea(); self.area.set_size_request(W, H); self.add(self.area)
+        self.area.connect("draw", self.on_draw)
+        self.kind = "vol"; self.target = 0.0; self.shown = 0.0; self.label = 0; self.muted = False
+        self.alpha = 0.0; self.fade_to = 0.0; self.timer = None; self.tick_id = None; self.visible_osd = False
+        self.connect("realize", lambda *_: self.get_window().input_shape_combine_region(cairo.Region(), 0, 0))
+
+    def pos(self, off=0):
+        d = Gdk.Display.get_default(); m = d.get_primary_monitor() or d.get_monitor(0); wa = m.get_workarea()
+        self.move(wa.x + (wa.width - W) // 2, wa.y + wa.height - H - 90 + int(off))
+
+    def mostrar(self, kind, value, label, muted=False):
+        global AZUL, NOCHE, CELESTE
+        AZUL, NOCHE, CELESTE = (color3(c) for c in _BASE)      # el color pudo cambiar desde la ultima vez
+        scr = self.get_screen(); self.comp = bool(scr.get_rgba_visual() and scr.is_composited())      # al arrancar podia no haber transparencias todavia
+        self.kind, self.target, self.label, self.muted = kind, max(0.0, min(1.0, value)), label, muted
+        if not self.visible_osd:
+            self.shown = self.target if False else self.shown; self.visible_osd = True; self.alpha = 0.0; self.pos(14); self.show_all()
+        self.fade_to = 1.0
+        if self.timer: GLib.source_remove(self.timer)
+        self.timer = GLib.timeout_add(1500, self.ocultar)
+        if not self.tick_id: self.tick_id = GLib.timeout_add(16, self.tick)
+
+    def ocultar(self): self.fade_to = 0.0; self.timer = None; return False
+
+    def tick(self):
+        self.shown += (self.target - self.shown) * 0.28
+        self.alpha += (self.fade_to - self.alpha) * 0.22
+        self.pos((1 - self.alpha) * 14); self.set_opacity(self.alpha if self.comp else 1.0); self.area.queue_draw()
+        if self.fade_to == 0.0 and self.alpha < 0.03:
+            self.hide(); self.visible_osd = False; self.tick_id = None; return False
+        return True
+
+    def rrect(self, cr, x, y, w, h, r):
+        cr.new_sub_path(); cr.arc(x + w - r, y + r, r, -math.pi/2, 0); cr.arc(x + w - r, y + h - r, r, 0, math.pi / 2)
+        cr.arc(x + r, y + h - r, r, math.pi / 2, math.pi); cr.arc(x + r, y + r, r, math.pi, 3 * math.pi / 2); cr.close_path()
+
+    def on_draw(self, w, cr):
+        if self.comp: cr.set_operator(cairo.OPERATOR_SOURCE); cr.set_source_rgba(0, 0, 0, 0); cr.paint(); cr.set_operator(cairo.OPERATOR_OVER)
+        self.rrect(cr, 1.5, 1.5, W - 3, H - 3, 22); cr.set_source_rgba(*NOCHE, 0.95); cr.fill_preserve()
+        cr.set_source_rgba(*AZUL, 1); cr.set_line_width(2); cr.stroke()
+        self.icono(cr, 38, H / 2)
+        x0, x1, h = 74, W - 84, 10; y = H / 2 - h / 2
+        self.rrect(cr, x0, y, x1 - x0, h, 5); cr.set_source_rgba(*color3((29/255, 47/255, 107/255)), 1); cr.fill()
+        fw = max(h, (x1 - x0) * self.shown)
+        if self.shown > 0.005:
+            g = cairo.LinearGradient(x0, 0, x1, 0); g.add_color_stop_rgb(0, *AZUL); g.add_color_stop_rgb(1, *CREMA)
+            self.rrect(cr, x0, y, fw, h, 5); cr.set_source(g); cr.fill()
+            cr.arc(x0 + fw - 1, H / 2, 8, 0, 2 * math.pi); cr.set_source_rgba(*CREMA, 1); cr.fill()
+        cr.set_source_rgba(*CREMA, 1); cr.select_font_face("Sans", 0, 1); cr.set_font_size(17)
+        t = "0%" if self.muted else "%d%%" % self.label; e = cr.text_extents(t)
+        cr.move_to(W - 22 - e.width, H / 2 + e.height / 2); cr.show_text(t)
+
+    def icono(self, cr, cx, cy):
+        cr.set_source_rgba(*CREMA, 1); cr.set_line_width(2.6); cr.set_line_cap(cairo.LINE_CAP_ROUND)
+        if self.kind == "bri":
+            cr.arc(cx, cy, 6, 0, 2 * math.pi); cr.fill()
+            for i in range(8):
+                a = i * math.pi / 4; cr.move_to(cx + 10 * math.cos(a), cy + 10 * math.sin(a)); cr.line_to(cx + 14 * math.cos(a), cy + 14 * math.sin(a)); cr.stroke()
+            return
+        cr.move_to(cx - 14, cy - 5); cr.line_to(cx - 8, cy - 5); cr.line_to(cx, cy - 12); cr.line_to(cx, cy + 12); cr.line_to(cx - 8, cy + 5); cr.line_to(cx - 14, cy + 5); cr.close_path(); cr.fill()
+        if self.muted or self.label == 0:
+            cr.set_source_rgba(*CELESTE, 1); cr.move_to(cx + 6, cy - 6); cr.line_to(cx + 16, cy + 6); cr.move_to(cx + 16, cy - 6); cr.line_to(cx + 6, cy + 6); cr.stroke(); return
+        n = 1 if self.label < 34 else (2 if self.label < 67 else 3)
+        for i in range(n): cr.arc(cx + 2, cy, 7 + i * 5, -0.8, 0.8); cr.stroke()
+
+class Demonio:
+    def __init__(self):
+        self.osd = OSD(); self.audio = leer_audio(); self.brillo = leer_brillo(); self.deb = None; self.proc = None
+        self.suscribir()
+        if self.brillo is not None: GLib.timeout_add(250, self.sondeo_brillo)
+
+    def suscribir(self):
+        try: self.proc = subprocess.Popen(["pactl", "subscribe"], stdout=subprocess.PIPE, text=True, env=dict(os.environ, LC_ALL="C"))
+        except Exception: GLib.timeout_add_seconds(5, self.suscribir); return False
+        GLib.io_add_watch(self.proc.stdout.fileno(), GLib.IO_IN | GLib.IO_HUP, self.on_evento); return False
+
+    def on_evento(self, fd, cond):
+        if cond & GLib.IO_HUP: GLib.timeout_add_seconds(2, self.suscribir); return False
+        linea = self.proc.stdout.readline()
+        if not linea: GLib.timeout_add_seconds(2, self.suscribir); return False
+        if " sink " in linea or " server" in linea:
+            if self.deb: GLib.source_remove(self.deb)
+            self.deb = GLib.timeout_add(40, self.revisar_audio)
+        return True
+
+    def revisar_audio(self):
+        self.deb = None; a = leer_audio()
+        if a is not None and a != self.audio:
+            self.audio = a; self.osd.mostrar("vol", min(a[0], 100) / 100.0, a[0], a[1])
+        return False
+
+    def sondeo_brillo(self):
+        b = leer_brillo()
+        if b is not None and abs(b - self.brillo) > 0.004:
+            self.brillo = b; self.osd.mostrar("bri", b, round(b * 100))
+        return True
+
+if __name__ == "__main__":
+    Demonio(); Gtk.main()

@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+# Avisos de UMBRA: historial de notificaciones (lo que antes mostraba la campana de la bandeja).
+# Lee el registro de xfce4-notifyd (~/.cache/xfce4/notifyd/log). Uso: umbra-avisos
+import os, re, sys, configparser, subprocess, time
+
+LOGF = os.path.expanduser("~/.cache/umbra/avisos.log")
+def log(m):
+    try:
+        os.makedirs(os.path.dirname(LOGF), exist_ok=True); open(LOGF, "a").write("%s %s\n" % (time.strftime("%H:%M:%S"), m))
+    except Exception: pass
+
+def ruta_registro():
+    base = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+    return os.path.join(base, "xfce4", "notifyd", "log")
+
+def _limpio(v):
+    return (v or "").replace("\\n", "\n").replace("\\t", "\t").replace("\\s", " ").replace("\\\\", "\\").strip()
+
+def leer_avisos(ruta, maximo=40):
+    """lista de dict(app, resumen, cuerpo, hora) del mas nuevo al mas viejo; [] si no hay registro o no se entiende"""
+    try: texto = open(ruta, encoding="utf-8", errors="replace").read()
+    except Exception: return []
+    cp = configparser.RawConfigParser(strict=False, delimiters=("=",), interpolation=None); cp.optionxform = str
+    try: cp.read_string(texto)
+    except Exception as e:
+        log("registro ilegible: %r" % e); return []
+    out = []
+    for sec in cp.sections():
+        g = cp[sec]
+        res = _limpio(g.get("summary", "")); cuerpo = _limpio(g.get("body", "")); app = _limpio(g.get("app_name", ""))
+        if not (res or cuerpo): continue
+        hora = sec.strip()
+        m = re.match(r"(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})", hora)
+        if m: hora = "%s/%s  %s:%s" % (m.group(3), m.group(2), m.group(4), m.group(5))
+        out.append({"app": app, "resumen": res, "cuerpo": cuerpo, "hora": hora, "orden": sec})
+    out.sort(key=lambda a: a["orden"], reverse=True)
+    return out[:maximo]
+
+def limpiar_registro(ruta):
+    try: open(ruta, "w").close(); return True
+    except Exception as e: log("limpiar: %r" % e); return False
+
+import sys as _sy; _sy.path.insert(0, "/usr/local/lib/umbra")
+try: from umbra_color import tinta, color3
+except Exception:                                  # sin el modulo de color: azul UMBRA de siempre
+    def tinta(p, css): p.load_from_data(css if isinstance(css, bytes) else css.encode())
+    def color3(c): return tuple(c)
+CSS = b"""
+window#avisos { background-color: #0B1330; }
+label { color: #EAF4FF; }
+.titulo { font-size: 18px; font-weight: bold; }
+.sub { color: #9fb4d9; font-size: 12px; }
+.res { font-size: 13px; font-weight: bold; }
+.cuerpo { color: #BFD6F5; font-size: 12px; }
+.app { color: #7DD3FC; font-size: 11px; }
+.tarjeta { background-color: #14214d; border: 1px solid #1d2f6b; border-radius: 14px; }
+button { background-image: none; box-shadow: none; text-shadow: none; background-color: #14214d; border: 1px solid #1d2f6b; border-radius: 12px; padding: 7px 12px; color: #EAF4FF; }
+button:hover { border-color: #2F6BFF; }
+scrolledwindow { background: transparent; }
+"""
+
+def main():
+    import gi
+    gi.require_version("Gtk", "3.0"); gi.require_version("Gdk", "3.0")
+    from gi.repository import Gtk, Gdk, GLib
+
+    class Avisos(Gtk.Application):
+        def __init__(self): super().__init__(application_id="org.umbra.Avisos"); self.win = None
+        def do_activate(self):
+            if self.win: self.win.present(); self.cargar(); return
+            css = Gtk.CssProvider(); tinta(css, CSS); Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_USER)
+            w = Gtk.ApplicationWindow(application=self, title="Avisos"); w.set_name("avisos"); w.set_default_size(420, 520); w.set_position(Gtk.WindowPosition.CENTER); self.win = w
+            caja = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin=18); w.add(caja)
+            t = Gtk.Label(label="Avisos", xalign=0); t.get_style_context().add_class("titulo"); caja.pack_start(t, False, False, 0)
+            self.sub = Gtk.Label(label="", xalign=0); self.sub.get_style_context().add_class("sub"); self.sub.set_line_wrap(True); caja.pack_start(self.sub, False, False, 0)
+            sw = Gtk.ScrolledWindow(); sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC); sw.set_vexpand(True)
+            self.lista = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8); sw.add(self.lista); caja.pack_start(sw, True, True, 0)
+            pie = Gtk.Box(spacing=8)
+            b1 = Gtk.Button(label="Limpiar"); b1.connect("clicked", lambda *_: (limpiar_registro(ruta_registro()), self.cargar())); pie.pack_start(b1, False, False, 0)
+            if self.hay("xfce4-notifyd-config"):
+                b2 = Gtk.Button(label="Ajustes de avisos"); b2.connect("clicked", lambda *_: subprocess.Popen(["xfce4-notifyd-config"], start_new_session=True)); pie.pack_start(b2, False, False, 0)
+            b3 = Gtk.Button(label="Cerrar"); b3.connect("clicked", lambda *_: w.close()); pie.pack_end(b3, False, False, 0)
+            caja.pack_start(pie, False, False, 0)
+            w.connect("key-press-event", lambda _w, e: (w.close() if e.keyval == Gdk.KEY_Escape else None) or False)
+            w.show_all(); self.cargar()
+        @staticmethod
+        def hay(cmd):
+            import shutil; return shutil.which(cmd) is not None
+        def cargar(self):
+            for h in self.lista.get_children(): self.lista.remove(h)
+            av = leer_avisos(ruta_registro())
+            self.sub.set_text("Los %d mas recientes." % len(av) if av else "No hay avisos guardados todavia. Los nuevos apareceran aqui.")
+            for a in av:
+                tj = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, margin=10); tj.get_style_context().add_class("tarjeta")
+                enc = "%s%s" % (a["app"], ("   " + a["hora"]) if a["hora"] else "")
+                if enc.strip(): l0 = Gtk.Label(label=enc, xalign=0); l0.get_style_context().add_class("app"); tj.pack_start(l0, False, False, 0)
+                if a["resumen"]: l1 = Gtk.Label(label=a["resumen"], xalign=0); l1.get_style_context().add_class("res"); l1.set_line_wrap(True); tj.pack_start(l1, False, False, 0)
+                if a["cuerpo"]: l2 = Gtk.Label(label=a["cuerpo"], xalign=0); l2.get_style_context().add_class("cuerpo"); l2.set_line_wrap(True); tj.pack_start(l2, False, False, 0)
+                self.lista.pack_start(tj, False, False, 0)
+            self.lista.show_all()
+
+    return Avisos().run(sys.argv[:1])
+
+if __name__ == "__main__":
+    try: sys.exit(main())
+    except Exception:
+        import traceback; log("fallo: " + traceback.format_exc()); raise

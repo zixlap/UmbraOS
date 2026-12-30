@@ -1,0 +1,244 @@
+#!/usr/bin/env python3
+# Redes de UMBRA: lista de Wi-Fi para conectarse sin icono en la bandeja. Usa nmcli (NetworkManager).
+# Uso: umbra-redes   (si ya esta abierta, la trae al frente)
+import os, re, sys, shutil, subprocess, threading, time
+
+LOGF = os.path.expanduser("~/.cache/umbra/redes.log")
+def log(m):
+    try:
+        os.makedirs(os.path.dirname(LOGF), exist_ok=True); open(LOGF, "a").write("%s %s\n" % (time.strftime("%H:%M:%S"), m))
+    except Exception: pass
+
+# ---------------- logica sin GTK (se puede probar sola) ----------------
+def nm(args, timeout=25):
+    """corre nmcli con idioma neutro; devuelve (codigo, salida, error)"""
+    try:
+        r = subprocess.run(["nmcli"] + args, capture_output=True, text=True, timeout=timeout, env=dict(os.environ, LC_ALL="C.UTF-8", LANGUAGE=""))
+        return r.returncode, r.stdout, r.stderr.strip()
+    except subprocess.TimeoutExpired: return 124, "", "tardo demasiado"
+    except Exception as e: return 127, "", str(e)
+
+def partir(linea):
+    """separa una linea de 'nmcli -t' respetando \\: y \\\\"""
+    return [p.replace("\\:", ":").replace("\\\\", "\\") for p in re.split(r"(?<!\\):", linea)]
+
+def parsear_redes(texto):
+    """texto de 'nmcli -t -f IN-USE,SSID,SIGNAL,SECURITY dev wifi list' -> lista de dict, sin repetidas, la mejor senal de cada nombre"""
+    mejores = {}
+    for l in texto.splitlines():
+        p = partir(l)
+        if len(p) < 4 or not p[1].strip(): continue
+        uso = p[0].strip() == "*"; ssid = p[1]; sen = int(p[2]) if p[2].isdigit() else 0; seg = p[3].strip()
+        r = {"ssid": ssid, "senal": sen, "uso": uso, "segura": seg not in ("", "--")}
+        o = mejores.get(ssid)
+        if o is None or uso or (not o["uso"] and sen > o["senal"]):
+            if o is not None and o["uso"] and not uso: continue
+            mejores[ssid] = r
+    return sorted(mejores.values(), key=lambda r: (not r["uso"], -r["senal"], r["ssid"].lower()))
+
+def parsear_guardadas(texto):
+    """'nmcli -t -f NAME,TYPE con show' -> conjunto de nombres de perfiles wifi guardados"""
+    g = set()
+    for l in texto.splitlines():
+        p = partir(l)
+        if len(p) >= 2 and p[1] in ("802-11-wireless", "wifi"): g.add(p[0])
+    return g
+
+def barras(sen):
+    n = 4 if sen >= 75 else 3 if sen >= 50 else 2 if sen >= 25 else 1
+    return "●" * n + "○" * (4 - n)
+
+def plan_conexion(r, guardadas):
+    """que hacer al tocar una red: 'desconectar' | 'perfil' | 'abierta' | 'clave'"""
+    if r["uso"]: return "desconectar"
+    if r["ssid"] in guardadas: return "perfil"
+    return "clave" if r["segura"] else "abierta"
+
+def bloqueo_fisico():
+    """True si el Wi-Fi esta apagado por una tecla o interruptor de la laptop (no por UMBRA)"""
+    _c, o, _e = nm(["-t", "-f", "WIFI-HW", "radio"], 4)
+    return o.strip() == "disabled"
+
+def error_claro(err):
+    """convierte los errores de nmcli en algo que se entienda"""
+    e = (err or "").lower()
+    if "secrets were required" in e or "802-11-wireless-security" in e or "property is invalid" in e: return "La clave no es correcta. Toca la red y escríbela otra vez."
+    if "no network with ssid" in e: return "Esa red ya no aparece. Acércate al router y busca de nuevo."
+    if "timeout" in e or "tardo" in e: return "La red tardó demasiado en responder. Intenta otra vez."
+    if "ip configuration" in e: return "La red aceptó la clave, pero no dio internet. Reinicia el router e intenta otra vez."
+    if "not authorized" in e: return "Tu usuario no tiene permiso para cambiar redes."
+    return "No se pudo: %s" % (err.splitlines()[-1] if err else "error desconocido")
+
+def estado_general():
+    """(wifi_encendido, hay_wifi, cable_texto)"""
+    _c, o, _e = nm(["-t", "-f", "TYPE,STATE,CONNECTION", "device"], 6)
+    hay = False; cable = ""
+    for l in o.splitlines():
+        p = partir(l)
+        if p and p[0] == "wifi": hay = True
+        if p and p[0] == "ethernet" and len(p) >= 3 and p[1] == "connected": cable = p[2]
+    _c, o2, _e = nm(["radio", "wifi"], 4)
+    return o2.strip() == "enabled", hay, cable
+
+def listar(forzar=False):
+    enc, hay, cable = estado_general(); fis = hay and not enc and bloqueo_fisico()
+    redes = []; guard = set()
+    if hay and enc:
+        base = ["-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "dev", "wifi", "list", "--rescan"]
+        c, o, _e = nm(base + ["yes" if forzar else "auto"], 20)
+        if c != 0: _c, o, _e = nm(base + ["no"], 8)          # si acaba de buscar, nmcli se niega: se usa lo que ya encontro
+        redes = parsear_redes(o)
+        _c, o, _e = nm(["-t", "-f", "NAME,TYPE", "con", "show"], 6); guard = parsear_guardadas(o)
+    return {"enc": enc, "hay": hay, "cable": cable, "redes": redes, "guard": guard, "fis": fis}
+
+# ---------------- ventana ----------------
+import sys as _sy; _sy.path.insert(0, "/usr/local/lib/umbra")
+try: from umbra_color import tinta, color3
+except Exception:                                  # sin el modulo de color: azul UMBRA de siempre
+    def tinta(p, css): p.load_from_data(css if isinstance(css, bytes) else css.encode())
+    def color3(c): return tuple(c)
+CSS = b"""
+window#redes { background-color: #0B1330; }
+label { color: #EAF4FF; }
+.titulo { font-size: 18px; font-weight: bold; }
+.sub { color: #9fb4d9; font-size: 12px; }
+.sec { color: #7DD3FC; font-size: 11px; font-weight: bold; }
+switch { background-color: #14214d; background-image: none; border: 1px solid #2F6BFF; border-radius: 14px; }
+switch:checked { background-color: #2F6BFF; }
+switch slider { background-color: #EAF4FF; background-image: none; border: none; border-radius: 12px; }
+button { background-image: none; box-shadow: none; text-shadow: none; background-color: #14214d; border: 1px solid #1d2f6b; border-radius: 12px; padding: 7px 12px; color: #EAF4FF; }
+button:hover { border-color: #2F6BFF; }
+button.on { background-image: linear-gradient(to bottom, #3f7bff, #2253d8); border-color: #7DD3FC; color: #FFFFFF; }
+button.suave { background-color: transparent; border-color: transparent; color: #9fb4d9; padding: 4px 8px; }
+button.suave:hover { color: #FF8FA3; }
+entry { background-color: #060d24; color: #EAF4FF; border: 1px solid #2F6BFF; border-radius: 10px; padding: 6px 8px; }
+scrolledwindow { background: transparent; }
+"""
+
+def main():
+    import gi
+    gi.require_version("Gtk", "3.0"); gi.require_version("Gdk", "3.0")
+    from gi.repository import Gtk, Gdk, GLib
+    if not shutil.which("nmcli"):
+        d = Gtk.MessageDialog(message_type=Gtk.MessageType.ERROR, buttons=Gtk.ButtonsType.CLOSE, text="No encuentro NetworkManager (nmcli)."); d.run(); return 1
+
+    class Redes(Gtk.Application):
+        def __init__(self):
+            super().__init__(application_id="org.umbra.Redes"); self.win = None; self.ocupado = False; self.datos = None; self.intentos = 0; self.pintando = False; self.aviso_fijo = None
+        def do_activate(self):
+            if self.win: self.win.present(); return
+            css = Gtk.CssProvider(); tinta(css, CSS); Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_USER)
+            w = Gtk.ApplicationWindow(application=self, title="Redes"); w.set_name("redes"); w.set_default_size(420, 520); w.set_position(Gtk.WindowPosition.CENTER)
+            self.win = w
+            caja = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin=18); w.add(caja)
+            t = Gtk.Label(label="Redes", xalign=0); t.get_style_context().add_class("titulo")
+            cab = Gtk.Box(spacing=10); cab.pack_start(t, True, True, 0); caja.pack_start(cab, False, False, 0)
+            self.sw = Gtk.Switch(valign=Gtk.Align.CENTER, tooltip_text="Encender o apagar el Wi-Fi"); self.sw.set_sensitive(False); self.sw.connect("notify::active", self.on_switch)
+            cab.pack_end(self.sw, False, False, 0); cab.pack_end(Gtk.Label(label="Wi-Fi"), False, False, 0)
+            self.estado = Gtk.Label(label="Buscando...", xalign=0); self.estado.get_style_context().add_class("sub"); self.estado.set_line_wrap(True); caja.pack_start(self.estado, False, False, 0)
+            sec = Gtk.Label(label="WI-FI DISPONIBLES", xalign=0); sec.get_style_context().add_class("sec"); caja.pack_start(sec, False, False, 0)
+            sw = Gtk.ScrolledWindow(); sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC); sw.set_vexpand(True)
+            self.lista = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6); sw.add(self.lista); caja.pack_start(sw, True, True, 0)
+            pie = Gtk.Box(spacing=8)
+            b1 = Gtk.Button(label="Buscar de nuevo"); b1.connect("clicked", lambda *_: self.buscar()); pie.pack_start(b1, False, False, 0)
+            if shutil.which("nm-connection-editor"):
+                b2 = Gtk.Button(label="Opciones avanzadas"); b2.connect("clicked", lambda *_: subprocess.Popen(["nm-connection-editor"], start_new_session=True)); pie.pack_start(b2, False, False, 0)
+            b3 = Gtk.Button(label="Cerrar"); b3.connect("clicked", lambda *_: w.close()); pie.pack_end(b3, False, False, 0)
+            caja.pack_start(pie, False, False, 0)
+            w.connect("key-press-event", lambda _w, e: (w.close() if e.keyval == Gdk.KEY_Escape else None) or False)
+            w.show_all(); self.refrescar()
+
+        def mensaje(self, txt): self.estado.set_text(txt)
+
+        def buscar(self): self.intentos = 0; self.refrescar(True)
+
+        def on_switch(self, sw, _p):
+            if self.pintando: return
+            on = sw.get_active(); sw.set_sensitive(False); self.intentos = 0; self.mensaje("Encendiendo el Wi-Fi..." if on else "Apagando el Wi-Fi...")
+            def tarea():
+                nm(["radio", "wifi", "on" if on else "off"], 8); time.sleep(2.5 if on else 0.8)
+                GLib.idle_add(lambda: (self.refrescar(on), False)[1])
+            threading.Thread(target=tarea, daemon=True).start()
+
+        def refrescar(self, forzar=False):
+            if self.ocupado: return
+            self.ocupado = True; self.mensaje("Buscando redes...")
+            def tarea():
+                try: d = listar(forzar)
+                except Exception as e: log("listar: %r" % e); d = None
+                GLib.idle_add(self.pintar, d)
+            threading.Thread(target=tarea, daemon=True).start()
+
+        def pintar(self, d):
+            self.ocupado = False
+            for h in self.lista.get_children(): self.lista.remove(h)
+            if d is None: self.mensaje("No pude leer las redes. Revisa que NetworkManager este activo."); return False
+            self.datos = d; partes = []
+            self.pintando = True; self.sw.set_active(d["hay"] and d["enc"]); self.sw.set_sensitive(d["hay"] and not d["fis"]); self.pintando = False
+            if d["cable"]: partes.append("Cable conectado: %s." % d["cable"])
+            if not d["hay"]: partes.append("No detecté una tarjeta Wi-Fi. En una máquina virtual es normal. Si tu PC sí tiene, avísanos en Ajustes, Reportar y sugerir.")
+            elif d["fis"]: partes.append("El Wi-Fi está bloqueado por una tecla o interruptor de tu laptop. Busca la tecla con una antena o un avión.")
+            elif not d["enc"]: partes.append("El Wi-Fi está apagado. Enciéndelo con el interruptor de arriba.")
+            else:
+                act = [r for r in d["redes"] if r["uso"]]; partes.append("Conectado a: %s" % act[0]["ssid"] if act else "Toca tu red para conectarte.")
+            self.mensaje(" ".join(partes))
+            for r in d["redes"]:
+                fila = Gtk.Box(spacing=6)
+                txt = "%s    %s%s" % (barras(r["senal"]), r["ssid"], "  (con clave)" if r["segura"] else "")
+                if r["uso"]: txt += "   - conectada"
+                b = Gtk.Button(label=txt); b.set_halign(Gtk.Align.FILL); b.get_child().set_xalign(0)
+                if r["uso"]: b.get_style_context().add_class("on")
+                b.connect("clicked", lambda _b, r=r: self.tocar(r)); fila.pack_start(b, True, True, 0)
+                if r["ssid"] in d["guard"] and not r["uso"]:
+                    o = Gtk.Button(label="Olvidar"); o.get_style_context().add_class("suave"); o.connect("clicked", lambda _b, r=r: self.olvidar(r)); fila.pack_start(o, False, False, 0)
+                self.lista.pack_start(fila, False, False, 0)
+            if d["hay"] and d["enc"] and not d["redes"]:
+                if self.intentos < 3:                        # recien encendido tarda unos segundos: busca solo hasta 3 veces mas
+                    self.intentos += 1; self.mensaje("Buscando redes..."); GLib.timeout_add(3000, lambda: (self.refrescar(True), False)[1])
+                else: self.mensaje("No encontré redes. Acércate al router y toca Buscar de nuevo.")
+            elif d["redes"]: self.intentos = 0
+            if self.aviso_fijo: self.mensaje(self.aviso_fijo); self.aviso_fijo = None
+            self.lista.show_all(); return False
+
+        def tocar(self, r):
+            if self.ocupado: return
+            plan = plan_conexion(r, self.datos["guard"] if self.datos else set())
+            if plan == "desconectar": self.correr(["con", "down", "id", r["ssid"]], "Desconectando de %s..." % r["ssid"]); return
+            if plan == "perfil": self.correr(["--wait", "30", "con", "up", "id", r["ssid"]], "Conectando a %s..." % r["ssid"]); return
+            if plan == "abierta": self.correr(["--wait", "30", "dev", "wifi", "connect", r["ssid"]], "Conectando a %s..." % r["ssid"]); return
+            clave = self.pedir_clave(r["ssid"])
+            if clave: self.correr(["--wait", "30", "dev", "wifi", "connect", r["ssid"], "password", clave], "Conectando a %s..." % r["ssid"], borrar=r["ssid"])
+
+        def pedir_clave(self, ssid):
+            d = Gtk.Dialog(title="Clave de %s" % ssid, transient_for=self.win, modal=True)
+            d.add_button("Cancelar", Gtk.ResponseType.CANCEL); ok = d.add_button("Conectar", Gtk.ResponseType.OK); d.set_default_response(Gtk.ResponseType.OK)
+            ca = d.get_content_area(); ca.set_spacing(8); ca.set_border_width(14)
+            l = Gtk.Label(label="Escribe la clave de \"%s\"" % ssid, xalign=0); ca.pack_start(l, False, False, 0)
+            e = Gtk.Entry(); e.set_visibility(False); e.set_activates_default(True); ca.pack_start(e, False, False, 0)
+            ver = Gtk.CheckButton(label="Mostrar clave"); ver.connect("toggled", lambda c: e.set_visibility(c.get_active())); ca.pack_start(ver, False, False, 0)
+            d.show_all(); r = d.run(); clave = e.get_text(); d.destroy()
+            return clave if r == Gtk.ResponseType.OK and clave else None
+
+        def olvidar(self, r): self.correr(["con", "delete", "id", r["ssid"]], "Olvidando %s..." % r["ssid"])
+
+        def correr(self, args, aviso, borrar=None):
+            if self.ocupado: return
+            self.ocupado = True; self.mensaje(aviso)
+            def tarea():
+                c, o, e = nm(args, 45)
+                if c != 0: log("%s -> %s %s" % (" ".join(a for a in args if a != "password")[:80], c, e[:200]))
+                if c != 0 and borrar: nm(["con", "delete", "id", borrar], 8)   # clave mala: no guardar ese perfil, asi la vuelve a pedir
+                GLib.idle_add(self.terminado, c, e)
+            threading.Thread(target=tarea, daemon=True).start()
+
+        def terminado(self, c, err):
+            self.ocupado = False
+            if c != 0: self.aviso_fijo = error_claro(err)
+            self.refrescar(); return False
+
+    return Redes().run(sys.argv[:1])
+
+if __name__ == "__main__":
+    try: sys.exit(main())
+    except Exception:
+        import traceback; log("fallo: " + traceback.format_exc()); raise

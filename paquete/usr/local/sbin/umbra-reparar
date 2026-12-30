@@ -1,0 +1,25 @@
+#!/bin/sh
+# UMBRA: repara una actualizacion cortada a la mitad y luego instala las nuevas.
+# Lo llama Ajustes -> Salud y seguridad con permiso de administrador. No recibe opciones.
+export DEBIAN_FRONTEND=noninteractive LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin; umask 022
+[ "$(id -u)" = 0 ] || { echo "ERROR:permiso"; exit 1; }
+REG=/var/log/umbra-reparar.log; echo "== $(date '+%F %T')" >> "$REG"
+paso() { echo "PASO:$1:$2"; echo "-- $2" >> "$REG"; }
+A="-o DPkg::Lock::Timeout=120 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold -o Dpkg::Use-Pty=0"
+libre=$(df -Pk / | awk 'NR==2{print $4}'); [ "${libre:-0}" -gt 600000 ] || { echo "ERROR:espacio"; exit 1; }
+paso 10 "Terminando lo que quedó a medias"
+i=0; while fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1; do i=$((i+1)); [ $i -gt 24 ] && { echo "ERROR:ocupado"; exit 1; }; sleep 5; done
+dpkg --force-confdef --force-confold --configure -a >> "$REG" 2>&1
+paso 30 "Arreglando programas incompletos"
+apt-get $A -y -f install >> "$REG" 2>&1
+paso 45 "Buscando novedades"
+find /var/lib/apt/lists/partial /var/cache/apt/archives/partial -type f -delete 2>/dev/null
+# hay red si contesto Debian o UMBRA. Que falle una fuente de otros (Brave, un disco que ya no esta) no detiene la reparacion.
+T=$(mktemp); apt-get $A update > "$T" 2>&1; cat "$T" >> "$REG"; red=0; grep -qE '^(Get|Hit):[0-9]+ https?://([a-z.-]*debian\.org|zixlap\.github\.io)[/ ]' "$T" && red=1; rm -f "$T"
+if [ $red = 1 ]; then paso 60 "Instalando actualizaciones"; apt-get $A -y --with-new-pkgs upgrade >> "$REG" 2>&1 || apt-get $A -y -f install >> "$REG" 2>&1; fi
+paso 90 "Revisando el arranque"
+for k in /boot/vmlinuz-*; do [ -e "$k" ] || continue; v=${k#/boot/vmlinuz-}; [ -s "/boot/initrd.img-$v" ] || { [ -d "/lib/modules/$v" ] && update-initramfs -c -k "$v" >> "$REG" 2>&1; f=1; }; done
+[ -n "$f" ] && command -v update-grub >/dev/null && update-grub >> "$REG" 2>&1
+paso 98 "Última revisión"
+if awk '/^Status: /{e=$NF; if (e ~ /^(half-installed|unpacked|half-configured|triggers-awaited|triggers-pending)$/ || / reinstreq /) n++} END{exit n?0:1}' /var/lib/dpkg/status; then echo "ERROR:quedan"; exit 1; fi
+[ $red = 1 ] && echo "LISTO" || echo "LISTO:sinred"

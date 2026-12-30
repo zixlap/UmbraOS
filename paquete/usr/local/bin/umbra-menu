@@ -1,0 +1,356 @@
+#!/usr/bin/env python3
+# Menu de aplicaciones de UMBRA OS: se abre en el centro de la barra y crece hacia arriba.
+import os, sys, time, signal, subprocess
+import gi
+gi.require_version("Gtk", "3.0"); gi.require_version("Gdk", "3.0")
+from gi.repository import Gtk, Gdk, Gio, GLib
+
+import sys as _sy; _sy.path.insert(0, "/usr/local/lib/umbra")
+try: from umbra_color import tinta, color3
+except Exception:                                  # sin el modulo de color: azul UMBRA de siempre
+    def tinta(p, css): p.load_from_data(css if isinstance(css, bytes) else css.encode())
+    def color3(c): return tuple(c)
+
+RUN = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+PIDF = os.path.join(RUN, "umbra-menu.pid"); CLOSEDF = os.path.join(RUN, "umbra-menu-closed")
+W, H = 640, 700
+MODOF = os.path.expanduser("~/.config/umbra/menu-modo")      # centro | esquina | derecha | pantalla
+def modo_actual():
+    try: m = open(MODOF).read().strip()
+    except Exception: m = ""
+    return m if m in ("centro", "esquina", "derecha", "pantalla") else "centro"
+PINNED = ["firefox-esr.desktop", "thunar.desktop", "steam.desktop", "vlc.desktop", "mousepad.desktop",
+          "xfce4-terminal.desktop", "libreoffice-writer.desktop", "libreoffice-calc.desktop",
+          "libreoffice-impress.desktop", "org.xfce.ristretto.desktop", "atril.desktop", "umbra-ajustes.desktop"]
+
+CSS = b"""
+window#umbra-menu-window { background-color: rgba(0,0,0,0); }
+window#umbra-menu-window.plano { background-color: #0B1330; }
+.um-root { background-color: rgba(11,19,48,0.97); border: 1px solid #2F6BFF; border-radius: 20px; }
+.um-root entry { background: #14214d; color: #EAF4FF; border: 1px solid #1d2f6b; border-radius: 12px; padding: 9px 12px; caret-color: #7DD3FC; }
+.um-root entry:focus { border-color: #2F6BFF; }
+.um-root.um-pantalla { background-color: rgba(8,14,36,0.93); border: none; border-radius: 0; }
+.um-cerrar { background: #14214d; color: #EAF4FF; border: 1px solid #2F6BFF; border-radius: 18px; min-width: 36px; min-height: 36px; padding: 0; }
+.um-cerrar:hover { background: #2F6BFF; }
+.um-tile-g { background: transparent; border: none; border-radius: 16px; color: #EAF4FF; padding: 14px 6px; box-shadow: none; }
+.um-tile-g:hover, .um-tile-g:focus { background: #14214d; }
+.um-tile-g label { color: #EAF4FF; font-size: 13px; }
+.um-titulo { color: #7DD3FC; font-size: 12px; font-weight: bold; }
+.um-tile { background: transparent; border: none; border-radius: 12px; color: #EAF4FF; padding: 8px 4px; box-shadow: none; }
+.um-tile:hover, .um-tile:focus { background: #14214d; }
+.um-tile label { color: #EAF4FF; font-size: 12px; }
+list, row { background: transparent; color: #EAF4FF; }
+row { border-radius: 10px; padding: 3px 8px; }
+row:hover { background: #14214d; }
+row:selected { background: #2F6BFF; color: #FFFFFF; }
+row label { color: #EAF4FF; }
+scrollbar slider { background: #2F6BFF; border-radius: 6px; min-width: 6px; }
+scrollbar trough { background: transparent; }
+.um-barra { border-top: 1px solid #1d2f6b; padding-top: 10px; }
+.um-barra label { color: #EAF4FF; font-weight: bold; }
+.um-power { background: #14214d; color: #EAF4FF; border: 1px solid #2F6BFF; border-radius: 18px; min-width: 36px; min-height: 36px; padding: 0; }
+.um-power:hover { background: #2F6BFF; }
+"""
+
+def cargar_apps():
+    vistos, apps = set(), []
+    for a in Gio.AppInfo.get_all():
+        if not a.should_show(): continue
+        n = a.get_name()
+        if n in vistos: continue
+        vistos.add(n); apps.append(a)
+    apps.sort(key=lambda a: a.get_name().lower())
+    return apps
+
+def cargar_fijadas():
+    out = []
+    for i in PINNED:
+        try: a = Gio.DesktopAppInfo.new(i)
+        except Exception: continue          # no esta instalada
+        if a is not None and a.should_show(): out.append(a)
+    return out
+
+def coincide(app, q):
+    if not q: return True
+    q = q.lower()
+    textos = [app.get_name() or "", app.get_description() or ""]
+    try: textos += list(app.get_keywords() or [])
+    except Exception: pass
+    return any(q in t.lower() for t in textos)
+
+class Menu(Gtk.Window):
+    def __init__(self):
+        super().__init__(type=Gtk.WindowType.TOPLEVEL)
+        self.set_name("umbra-menu-window")
+        self.set_decorated(False); self.set_skip_taskbar_hint(True); self.set_skip_pager_hint(True)
+        self.set_keep_above(True); self.set_resizable(True); self.set_default_size(W, H)
+        self.set_type_hint(Gdk.WindowTypeHint.DIALOG)
+        scr = self.get_screen(); vis = scr.get_rgba_visual()
+        if vis and scr.is_composited(): self.set_visual(vis); self.set_app_paintable(True)
+        else: self.get_style_context().add_class("plano")
+        css = Gtk.CssProvider(); tinta(css, CSS)
+        Gtk.StyleContext.add_provider_for_screen(scr, css, Gtk.STYLE_PROVIDER_PRIORITY_USER)
+        self.apps = cargar_apps(); self.query = ""; self.armado = False; self.sucio = False; self.mostrado = False
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10); root.get_style_context().add_class("um-root")
+        for s in ("top", "bottom", "start", "end"): getattr(root, "set_margin_" + s)(0)
+        inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin=18); root.pack_start(inner, True, True, 0)
+        self.root = root; self.inner = inner; self.modo = "centro"; self.fs = False
+        self.add(root)
+
+        self.entry = Gtk.SearchEntry(); self.entry.set_placeholder_text("Buscar aplicaciones...")
+        self.entry.connect("search-changed", self.on_search); self.entry.connect("activate", self.on_enter)
+        inner.pack_start(self.entry, False, False, 0)
+
+        self.t_fij = Gtk.Label(label="Fijadas", xalign=0); self.t_fij.get_style_context().add_class("um-titulo")
+        inner.pack_start(self.t_fij, False, False, 0)
+        self.fij = Gtk.FlowBox(); self.fij.set_max_children_per_line(6); self.fij.set_min_children_per_line(6)
+        self.fij.set_selection_mode(Gtk.SelectionMode.NONE); self.fij.set_homogeneous(True)
+        for a in cargar_fijadas(): self.fij.add(self.tile(a))
+        inner.pack_start(self.fij, False, False, 0)
+
+        self.t_all = Gtk.Label(label="Todas las aplicaciones", xalign=0); self.t_all.get_style_context().add_class("um-titulo")
+        inner.pack_start(self.t_all, False, False, 4)
+        self.lista = Gtk.ListBox(); self.lista.set_selection_mode(Gtk.SelectionMode.SINGLE); self.lista.set_filter_func(self.filtro)
+        self.lista.connect("row-activated", lambda lb, r: self.lanzar(r.app))
+        for a in self.apps: self.lista.add(self.fila(a))
+        sw = Gtk.ScrolledWindow(); sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC); sw.set_vexpand(True); sw.add(self.lista)
+        self.sw = sw; inner.pack_start(sw, True, True, 0)
+
+        # cuadricula de iconos grandes (solo se usa en modo pantalla completa; se arma la primera vez)
+        self.grid = Gtk.FlowBox(); self.grid.set_selection_mode(Gtk.SelectionMode.NONE); self.grid.set_homogeneous(True)
+        self.grid.set_min_children_per_line(3); self.grid.set_max_children_per_line(12); self.grid.set_filter_func(self.filtro_grid)
+        self.grid.set_valign(Gtk.Align.START); self.grid_listo = False
+        self.sw2 = Gtk.ScrolledWindow(); self.sw2.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC); self.sw2.set_vexpand(True); self.sw2.add(self.grid)
+        inner.pack_start(self.sw2, True, True, 0)
+
+        barra = Gtk.Box(spacing=8); barra.get_style_context().add_class("um-barra")
+        barra.pack_start(Gtk.Label(label=GLib.get_real_name() if GLib.get_real_name() != "Unknown" else GLib.get_user_name(), xalign=0), True, True, 6)
+        p = Gtk.Button(label="⏻"); p.get_style_context().add_class("um-power"); p.connect("clicked", self.on_power)
+        barra.pack_end(p, False, False, 0); inner.pack_start(barra, False, False, 0)
+        self.btn_x = Gtk.Button(label="✕"); self.btn_x.get_style_context().add_class("um-cerrar"); self.btn_x.connect("clicked", lambda *_: self.salir())
+        barra.pack_end(self.btn_x, False, False, 8)
+
+        self.connect("key-press-event", self.on_key); self.connect("focus-out-event", self.on_focus_out)
+        self.connect("delete-event", lambda *_: (self.salir(), True)[1])
+        # Se queda cargado en segundo plano: si se instala o quita una app, se rearma al abrir.
+        try: Gio.AppInfoMonitor.get().connect("changed", lambda *_: setattr(self, "sucio", True))
+        except Exception: pass
+        self.add_events(Gdk.EventMask.BUTTON_PRESS_MASK); self.connect("button-press-event", self.on_clic_fuera)
+        self.show_all(); self.hide()          # se construye una sola vez, ya listo para mostrarse
+
+    def rearmar_lista(self):
+        self.apps = cargar_apps(); self.grid_listo = False
+        for r in self.lista.get_children(): self.lista.remove(r)
+        for a in self.apps: self.lista.add(self.fila(a))
+        for c in self.fij.get_children(): self.fij.remove(c)
+        for a in cargar_fijadas(): self.fij.add(self.tile(a))
+        self.lista.show_all(); self.fij.show_all(); self.sucio = False
+
+    def mostrar(self):
+        if self.sucio: self.rearmar_lista()
+        self.armado = False; self.entry.set_text("")
+        self.fij.set_visible(True); self.t_fij.set_visible(True); self.t_all.set_text("Todas las aplicaciones")
+        self.sw.get_vadjustment().set_value(0); self.sw2.get_vadjustment().set_value(0)
+        self.aplicar_modo()
+        self.posicionar(); self.set_opacity(0.0); self.show()
+        try:
+            from gi.repository import GdkX11
+            self.present_with_time(GdkX11.x11_get_server_time(self.get_window()))
+        except Exception: self.present()
+        self.entry.grab_focus(); self.mostrado = True; self.animar()
+        GLib.timeout_add(500, self.armar)
+
+    def alternar(self):
+        if self.mostrado and self.get_visible(): self.salir()
+        elif not recien_cerrado(): self.mostrar()
+        return False
+
+    def tile(self, app):
+        b = Gtk.Button(); b.set_relief(Gtk.ReliefStyle.NONE); b.get_style_context().add_class("um-tile")
+        bx = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        img = Gtk.Image.new_from_gicon((app.get_icon() or Gio.ThemedIcon.new("application-x-executable")), Gtk.IconSize.DIALOG); img.set_pixel_size(44)
+        lb = Gtk.Label(label=app.get_name()); lb.set_ellipsize(3); lb.set_max_width_chars(11)
+        bx.pack_start(img, False, False, 0); bx.pack_start(lb, False, False, 0); b.add(bx)
+        b.connect("clicked", lambda *_: self.lanzar(app)); return b
+
+    def tile_g(self, app):
+        b = Gtk.Button(); b.set_relief(Gtk.ReliefStyle.NONE); b.get_style_context().add_class("um-tile-g"); b.app = app
+        bx = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        img = Gtk.Image.new_from_gicon((app.get_icon() or Gio.ThemedIcon.new("application-x-executable")), Gtk.IconSize.DIALOG); img.set_pixel_size(64)
+        lb = Gtk.Label(label=app.get_name()); lb.set_ellipsize(3); lb.set_max_width_chars(14)
+        bx.pack_start(img, False, False, 0); bx.pack_start(lb, False, False, 0); b.add(bx)
+        b.connect("clicked", lambda *_: self.lanzar(app)); return b
+
+    def armar_grid(self):
+        for c in self.grid.get_children(): self.grid.remove(c)
+        fij = cargar_fijadas(); ids = {a.get_id() for a in fij}
+        for a in fij + [a for a in self.apps if a.get_id() not in ids]:
+            c = Gtk.FlowBoxChild(); c.app = a; c.add(self.tile_g(a)); self.grid.add(c)
+        self.grid.show_all(); self.grid_listo = True
+
+    def filtro_grid(self, child): return coincide(child.app, self.query)
+
+    def fila(self, app):
+        r = Gtk.ListBoxRow(); r.app = app
+        bx = Gtk.Box(spacing=12, margin_top=2, margin_bottom=2)
+        img = Gtk.Image.new_from_gicon((app.get_icon() or Gio.ThemedIcon.new("application-x-executable")), Gtk.IconSize.LARGE_TOOLBAR); img.set_pixel_size(28)
+        bx.pack_start(img, False, False, 0); bx.pack_start(Gtk.Label(label=app.get_name(), xalign=0), True, True, 0)
+        r.add(bx); return r
+
+    def filtro(self, row): return coincide(row.app, self.query)
+
+    def on_search(self, e):
+        self.query = e.get_text().strip(); buscando = bool(self.query)
+        for w in (self.fij, self.t_fij): w.set_visible(not buscando and not self.fs)
+        self.t_all.set_text("Resultados" if buscando else "Todas las aplicaciones")
+        self.lista.invalidate_filter(); self.grid.invalidate_filter()
+        self.sw.get_vadjustment().set_value(0); self.sw2.get_vadjustment().set_value(0)
+        if buscando:
+            for r in self.lista.get_children():
+                if r.get_child_visible() and coincide(r.app, self.query): self.lista.select_row(r); break
+
+    def on_enter(self, *_):
+        if self.fs:
+            for c in self.grid.get_children():
+                if c.get_child_visible() and coincide(c.app, self.query): self.lanzar(c.app); return
+            return
+        r = self.lista.get_selected_row()
+        if r is not None: self.lanzar(r.app)
+
+    def lanzar(self, app):
+        try: app.launch([], Gdk.Display.get_default().get_app_launch_context())
+        except Exception as ex: print("umbra-menu:", ex, file=sys.stderr)
+        self.salir()
+
+    def on_power(self, *_):
+        subprocess.Popen(["umbra-power"], start_new_session=True); self.salir()
+
+    def on_key(self, w, e):
+        if e.keyval == Gdk.KEY_Escape: self.salir(); return True
+        if e.keyval == Gdk.KEY_Down and self.entry.has_focus() and self.fs:
+            for c in self.grid.get_children():
+                if c.get_child_visible() and coincide(c.app, self.query): c.get_child().grab_focus(); return True
+            return False
+        if e.keyval == Gdk.KEY_Down and self.entry.has_focus():
+            r = self.lista.get_selected_row() or self.lista.get_row_at_index(0)
+            if r: r.grab_focus(); return True
+        return False
+
+    def armar(self): self.armado = True; return False
+    def on_focus_out(self, *_):
+        if self.armado: GLib.timeout_add(120, self.revisar_foco)
+    def on_clic_fuera(self, w, e):
+        if not self.fs: return False
+        a = self.inner.get_allocation()
+        if not (a.x <= e.x <= a.x + a.width and a.y <= e.y <= a.y + a.height): self.salir(); return True
+        return False
+
+    def revisar_foco(self):
+        if not self.is_active(): self.salir()
+        return False
+
+    def aplicar_modo(self):
+        self.modo = modo_actual(); self.fs = (self.modo == "pantalla")
+        ctx = self.root.get_style_context()
+        (ctx.add_class if self.fs else ctx.remove_class)("um-pantalla")
+        if self.fs:
+            if not self.grid_listo: self.armar_grid()
+            d = Gdk.Display.get_default(); m = d.get_primary_monitor() or d.get_monitor(0); g = m.get_geometry()
+            self.inner.set_halign(Gtk.Align.CENTER); self.inner.set_size_request(min(1180, g.width - 120), -1)
+            self.inner.set_margin_top(40); self.inner.set_margin_bottom(30)
+        else:
+            self.inner.set_halign(Gtk.Align.FILL); self.inner.set_size_request(-1, -1)
+            self.inner.set_margin_top(0); self.inner.set_margin_bottom(0)
+        self.sw.set_visible(not self.fs); self.sw2.set_visible(self.fs)
+        self.btn_x.set_visible(self.fs)
+        self.fij.set_visible(not self.fs); self.t_fij.set_visible(not self.fs)
+        self.t_all.set_visible(not self.fs)
+        self.t_all.set_text("Todas las aplicaciones")
+        self.query = ""
+
+    def posicionar(self):
+        if self.fs:
+            d = Gdk.Display.get_default(); m = d.get_primary_monitor() or d.get_monitor(0); g = m.get_geometry()
+            self.x, self.y = g.x, g.y
+            self.set_size_request(g.width, g.height); self.resize(g.width, g.height); self.move(g.x, g.y)
+            if not self.is_visible(): self.fullscreen()
+            return
+        try: self.unfullscreen()
+        except Exception: pass
+        self.posicionar_normal()
+
+    def posicionar_normal(self):
+        d = Gdk.Display.get_default(); m = d.get_primary_monitor() or d.get_monitor(0); wa = m.get_workarea()
+        if self.modo == "esquina": self.x = wa.x + 12
+        elif self.modo == "derecha": self.x = wa.x + wa.width - W - 12
+        else: self.x = wa.x + (wa.width - W) // 2
+        g = m.get_geometry(); fondo = wa.y + wa.height - 12                # borde de abajo: encima del panel
+        if subprocess.run(["pgrep", "-f", "umbra-dock$"], stdout=subprocess.DEVNULL).returncode == 0:
+            fondo = min(fondo, g.y + g.height - 68)                        # y encima del dock flotante (~58 px de alto)
+        hh = min(H, fondo - wa.y - 12); self.y = fondo - hh
+        self.set_size_request(W, hh); self.resize(W, hh); self.move(self.x, self.y + 28)
+
+    def animar(self):
+        self.t0 = time.monotonic(); self.set_opacity(0.0)
+        def paso():
+            k = min(1.0, (time.monotonic() - self.t0) / 0.18); e = 1 - (1 - k) ** 3
+            if not self.fs: self.move(self.x, int(self.y + 28 * (1 - e)))
+            self.set_opacity(e)
+            return k < 1.0
+        GLib.timeout_add(16, paso)
+
+    def salir(self):
+        # Ya no se cierra el programa: solo se oculta (asi el siguiente clic es instantaneo).
+        if not self.get_visible(): return
+        try: open(CLOSEDF, "w").write(str(time.time()))
+        except Exception: pass
+        self.mostrado = False; self.hide()
+
+def demonio_vivo():
+    """PID del menu residente si existe de verdad, o None."""
+    try:
+        pid = int(open(PIDF).read().strip()); os.kill(pid, 0)
+        if b"umbra-menu" not in open("/proc/%d/cmdline" % pid, "rb").read(): return None
+        return pid
+    except Exception: return None
+
+def recien_cerrado():
+    try: return time.time() - float(open(CLOSEDF).read()) < 0.45
+    except Exception: return False
+
+def main():
+    daemon = "--daemon" in sys.argv
+    pid = demonio_vivo()
+    if pid and pid != os.getpid():                 # ya hay uno cargado: solo avisarle (abrir/cerrar)
+        if not daemon: os.kill(pid, signal.SIGUSR1)
+        return
+    if not daemon:                                  # no habia: arrancarlo en segundo plano y abrirlo
+        subprocess.Popen([os.path.abspath(sys.argv[0]), "--daemon", "--show"], start_new_session=True)
+        return
+    open(PIDF, "w").write(str(os.getpid()))
+    m = Menu()
+    _hbf = os.path.join(RUN, "umbra-menu.hb")
+    def _hb():
+        try: open(_hbf, "w").write("1")
+        except Exception: pass
+        return True
+    _hb(); GLib.timeout_add_seconds(2, _hb)
+    _ah = {"t": time.time()}
+    def _ahorro():
+        # UMBRA modo ahorro: si esta activado y la ventana lleva 25 s oculta, se cierra para liberar memoria (se vuelve a abrir al tocarla)
+        try: on = open(os.path.expanduser("~/.config/umbra/ahorro")).read().strip() == "1"
+        except Exception: on = False
+        if m.get_visible() or not on: _ah["t"] = time.time()
+        elif time.time() - _ah["t"] > 25: Gtk.main_quit(); return False
+        return True
+    GLib.timeout_add_seconds(5, _ahorro)
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, lambda: (GLib.idle_add(m.alternar), True)[1])
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, lambda: (Gtk.main_quit(), False)[1])
+    if "--show" in sys.argv: GLib.idle_add(m.alternar)
+    try: Gtk.main()
+    finally:
+        try: os.remove(PIDF)
+        except Exception: pass
+
+if __name__ == "__main__": main()

@@ -1,0 +1,83 @@
+# Pantalla de carga de UMBRA OS: aparece el diamante y la manta se arma cristal por cristal.
+Window.SetBackgroundTopColor(0.020, 0.035, 0.085);
+Window.SetBackgroundBottomColor(0.035, 0.060, 0.170);
+sw = Window.GetWidth(); sh = Window.GetHeight();
+k = sw / 1366.0; kh = sh / 768.0;
+if (kh < k) k = kh;
+if (k < 0.6) k = 0.6;
+if (k > 1.9) k = 1.9;
+S = k * 0.5;
+ox = sw / 2 - 260 * S; oy = sh / 2 - 290 * S;
+n = 25; frame = 0; lista = 0;
+fun carga(nombre) { local.i = Image(nombre); return i.Scale(i.GetWidth() * global.S, i.GetHeight() * global.S); }
+
+halo_i = Image("halo.png"); halo_i = halo_i.Scale(910 * S, 806 * S);
+halo = Sprite(halo_i); halo.SetX(sw / 2 - halo_i.GetWidth() / 2); halo.SetY(sh / 2 - 30 * S - halo_i.GetHeight() / 2); halo.SetZ(1); halo.SetOpacity(0);
+br_i = carga("brillo.png"); br = Sprite(br_i); br.SetX(ox + 348.5 * S - br_i.GetWidth() / 2); br.SetY(oy + 72.0 * S - br_i.GetHeight() / 2); br.SetZ(39); br.SetOpacity(0);
+di_i = carga("diamante.png"); di = Sprite(di_i); di.SetX(ox + 328 * S); di.SetY(oy + 41 * S); di.SetZ(40); di.SetOpacity(0);
+px[0] = 254; py[0] = 16; ux[0] = 0.081; uy[0] = -0.997;
+px[1] = 319; py[1] = 55; ux[1] = 0.606; uy[1] = -0.795;
+px[2] = 220; py[2] = 101; ux[2] = -0.178; uy[2] = -0.984;
+px[3] = 319; py[3] = 132; ux[3] = 0.783; uy[3] = -0.622;
+px[4] = 220; py[4] = 132; ux[4] = -0.112; uy[4] = -0.994;
+px[5] = 287; py[5] = 132; ux[5] = 0.716; uy[5] = -0.698;
+px[6] = 140; py[6] = 101; ux[6] = -0.590; uy[6] = -0.807;
+px[7] = 370; py[7] = 155; ux[7] = 0.981; uy[7] = -0.193;
+px[8] = 164; py[8] = 161; ux[8] = -0.937; uy[8] = -0.349;
+px[9] = 287; py[9] = 212; ux[9] = 0.916; uy[9] = 0.402;
+px[10] = 110; py[10] = 111; ux[10] = -0.850; uy[10] = -0.527;
+px[11] = 370; py[11] = 222; ux[11] = 0.979; uy[11] = 0.205;
+px[12] = 110; py[12] = 161; ux[12] = -0.967; uy[12] = -0.253;
+px[13] = 348; py[13] = 222; ux[13] = 0.869; uy[13] = 0.495;
+px[14] = 164; py[14] = 212; ux[14] = -0.879; uy[14] = 0.476;
+px[15] = 265; py[15] = 212; ux[15] = 0.244; uy[15] = 0.970;
+px[16] = 200; py[16] = 212; ux[16] = -0.523; uy[16] = 0.853;
+px[17] = 223; py[17] = 212; ux[17] = -0.277; uy[17] = 0.961;
+px[18] = 5; py[18] = 111; ux[18] = -0.943; uy[18] = -0.333;
+px[19] = 433; py[19] = 241; ux[19] = 0.909; uy[19] = 0.417;
+px[20] = 196; py[20] = 334; ux[20] = -0.502; uy[20] = 0.865;
+px[21] = 223; py[21] = 360; ux[21] = -0.275; uy[21] = 0.961;
+px[22] = 202; py[22] = 370; ux[22] = -0.350; uy[22] = 0.937;
+px[23] = 192; py[23] = 370; ux[23] = -0.405; uy[23] = 0.914;
+px[24] = 105; py[24] = 402; ux[24] = -0.474; uy[24] = 0.880;
+for (i = 0; i < n; i++) { im[i] = carga("c" + i + ".png"); sp[i] = Sprite(im[i]); sp[i].SetZ(20); sp[i].SetOpacity(0); }
+pt_i = Image("punto.png"); pt_i = pt_i.Scale(12 * k, 12 * k);
+for (i = 0; i < 3; i++) { pt[i] = Sprite(pt_i); pt[i].SetX(sw / 2 + (i - 1) * 26 * k - pt_i.GetWidth() / 2); pt[i].SetY(oy + 590 * S); pt[i].SetZ(30); pt[i].SetOpacity(0); }
+
+fun corta(v) { if (v < 0) return 0; if (v > 1) return 1; return v; }
+fun refresh() {
+  global.frame = global.frame + 1;
+  local.t = global.frame / 50.0;
+  global.di.SetOpacity(corta(t / 0.35));
+  global.br.SetOpacity(corta(t / 0.5) * (0.75 + 0.25 * Math.Sin(t * 2.4)));
+  if (global.lista == 0) {
+    for (i = 0; i < global.n; i++) {
+      local.p = corta((t - 0.30 - i * 0.035) / 0.45);
+      local.q = 1 - p; q = q * q * q;
+      global.sp[i].SetX(global.ox + (global.px[i] + global.ux[i] * 130 * q) * global.S);
+      global.sp[i].SetY(global.oy + (global.py[i] + global.uy[i] * 130 * q) * global.S);
+      global.sp[i].SetOpacity(p);
+    }
+    global.halo.SetOpacity(corta((t - 0.4) / 1.2) * 0.8);
+    if (t > 0.80 + global.n * 0.035) global.lista = 1;
+  } else {
+    global.halo.SetOpacity(0.72 + 0.10 * Math.Sin(t * 1.6));
+    for (i = 0; i < 3; i++) global.pt[i].SetOpacity(corta((t - 2.0) / 0.6) * (0.30 + 0.70 * corta(Math.Sin(t * 3.2 - i * 0.8))));
+  }
+}
+Plymouth.SetRefreshFunction(refresh);
+
+# Contrasena de disco cifrado (si el usuario la activa al instalar).
+pw_sprite = Sprite(); pw_sprite.SetOpacity(0);
+fun password_cb(prompt, bullets) {
+  s = prompt + " ";
+  for (i = 0; i < bullets; i++) s = s + "*";
+  img = Image.Text(s, 0.92, 0.97, 1.0, 1.0);
+  global.pw_sprite.SetImage(img);
+  global.pw_sprite.SetX(global.sw / 2 - img.GetWidth() / 2);
+  global.pw_sprite.SetY(global.oy + 640 * global.S);
+  global.pw_sprite.SetZ(50); global.pw_sprite.SetOpacity(1);
+}
+fun normal_cb() { global.pw_sprite.SetOpacity(0); }
+Plymouth.SetDisplayPasswordFunction(password_cb);
+Plymouth.SetDisplayNormalFunction(normal_cb);

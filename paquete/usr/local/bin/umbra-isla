@@ -1,0 +1,449 @@
+#!/usr/bin/env python3
+# UMBRA isla: la pastilla de arriba (hora + musica). Una sola pieza dibujada por nosotros:
+# sin musica = solo la hora, al centro. Con musica = la pastilla se ensancha, la hora se desliza a la izquierda
+# y aparece lo que suena. Gasta casi nada: la hora se redibuja 1 vez por minuto; la musica llega por eventos.
+import os, sys, signal, subprocess, threading, time, math
+
+sys.path.insert(0, "/usr/local/lib/umbra")
+try: import reloj
+except Exception: reloj = None                     # sin el modulo: la hora de siempre
+
+RUN = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+PIDF = os.path.join(RUN, "umbra-isla.pid")
+CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")), "umbra")
+PRUEBA = os.path.join(CACHE, "musica-prueba")
+LOGF = os.path.join(CACHE, "isla.log")
+
+# medidas (px)
+H = 40            # alto de la pastilla
+GAP_TOP = 6       # hueco entre el borde de la pantalla y la pastilla
+WIN_H = H + GAP_TOP + 6
+WMAX = 620        # ancho maximo de la ventana (la pastilla crece dentro de ella)
+PADX = 24         # margen izquierdo/derecho dentro de la pastilla
+SEP = 20          # espacio entre la hora y la musica
+MAXCHARS = 40     # el titulo se corta con ... pasando de esto
+EXP_W = 440       # ancho de la isla abierta (controles de musica)
+EXP_H = 150       # alto de la isla abierta
+EXP_SEG = 6       # se cierra sola tras estos segundos sin tocarla
+
+_AC = {"t": 0.0, "mt": None, "gen": 0, "c": {"borde": (0.184, 0.42, 1.0), "claro": (0.49, 0.83, 0.99), "fondo": (0.043, 0.075, 0.188)}}
+def _ac(nombre, a=1.0):
+    """Color de la paleta UMBRA segun el fondo de pantalla (~/.config/umbra/acento.conf). Si no hay archivo: azul UMBRA."""
+    import time as _t, os as _os
+    ahora = _t.monotonic()
+    if ahora - _AC["t"] > 1.0:
+        _AC["t"] = ahora
+        try:
+            ruta = _os.path.expanduser("~/.config/umbra/acento.conf"); mt = _os.stat(ruta).st_mtime
+            if mt != _AC["mt"]:
+                nuevo = {}
+                for l in open(ruta):
+                    k, _, v = l.strip().partition("=")
+                    if k.lower() in ("borde", "claro", "fondo") and len(v) == 7 and v[0] == "#": nuevo[k.lower()] = tuple(int(v[i:i + 2], 16) / 255.0 for i in (1, 3, 5))
+                if len(nuevo) == 3: _AC["c"] = nuevo; _AC["mt"] = mt; _AC["gen"] += 1
+        except Exception: pass
+    r, g, b = _AC["c"][nombre]; return (r, g, b, a)
+
+def _acento_tick(win):
+    _ac("borde")
+    if getattr(win, "_acento_gen", None) != _AC["gen"]:
+        win._acento_gen = _AC["gen"]; win.queue_draw()
+    return True
+
+def _hora_umbra(t=None):
+    """Hora para mostrar segun Ajustes > Fecha y hora (12 o 24 h)."""
+    import time as _t, re as _re, os as _os
+    t = t or _t.localtime(); f = "24"
+    try:
+        for l in open(_os.path.expanduser("~/.config/umbra/hora.conf")):
+            m = _re.match(r"^\s*FORMATO\s*=\s*(12|24)\s*$", l)
+            if m: f = m.group(1)
+    except Exception: pass
+    if f == "12": return "%d:%02d %s" % (t.tm_hour % 12 or 12, t.tm_min, "AM" if t.tm_hour < 12 else "PM")
+    return "%02d:%02d" % (t.tm_hour, t.tm_min)
+
+def log(msg):
+    try:
+        os.makedirs(CACHE, exist_ok=True)
+        with open(LOGF, "a") as f: f.write("%s %s\n" % (time.strftime("%H:%M:%S"), msg))
+    except Exception: pass
+
+def ease(x):
+    """suavizado de salida: arranca rapido y frena al final"""
+    x = min(max(x, 0.0), 1.0); return 1 - (1 - x) ** 3
+
+def recortar(t, n=MAXCHARS):
+    t = " ".join((t or "").split())
+    return t if len(t) <= n else t[: n - 1].rstrip() + "…"
+
+def anchos(tw, mw, prog):
+    """ancho de la pastilla: solo hora (prog=0) -> hora + musica (prog=1). Devuelve (ancho, alfa_musica)"""
+    idle = tw + 2 * PADX
+    full = tw + SEP + mw + 2 * PADX
+    e = ease(prog)
+    return idle + (full - idle) * e, max(0.0, (prog - 0.35) / 0.65) ** 2
+
+def leer_pid():
+    try: return int(open(PIDF).read().strip())
+    except Exception: return None
+
+def vivo(pid):
+    if not pid: return False
+    try:
+        os.kill(pid, 0)
+        return "umbra-isla" in open("/proc/%d/cmdline" % pid).read()
+    except Exception: return False
+
+def main():
+    pid = leer_pid()
+    if vivo(pid) and pid != os.getpid():
+        return 0                                   # ya hay una isla corriendo
+    import gi
+    gi.require_version("Gtk", "3.0"); gi.require_version("Gdk", "3.0")
+    gi.require_version("Pango", "1.0"); gi.require_version("PangoCairo", "1.0")
+    from gi.repository import Gtk, Gdk, GLib, Pango, PangoCairo
+    import cairo
+    try:
+        gi.require_version("GdkX11", "3.0"); from gi.repository import GdkX11
+    except Exception: GdkX11 = None
+
+    class Isla(Gtk.Window):
+        def __init__(self):
+            super().__init__(type=Gtk.WindowType.TOPLEVEL)
+            self.set_title("umbra-isla"); self.set_decorated(False); self.set_app_paintable(True)
+            self.set_skip_taskbar_hint(True); self.set_skip_pager_hint(True); self.set_keep_above(True); self.stick()
+            self.set_accept_focus(False); self.set_focus_on_map(False); self.set_resizable(False)
+            self.set_type_hint(Gdk.WindowTypeHint.DOCK)
+            scr = self.get_screen(); vis = scr.get_rgba_visual()
+            self.componiendo = bool(vis) and scr.is_composited()
+            if vis: self.set_visual(vis)
+            scr.connect("composited-changed", self.compositor)          # al entrar, la isla puede ganarle al que da las transparencias: se entera cuando llega
+            self.musica = None; self.prog = 0.0; self.meta = 0.0; self.anim = False
+            self.hora = ""; self.tw = 60; self.mw = 0
+            self.info = None                              # {"st","art","tit"} del reproductor (sonando o en pausa)
+            self.exp = 0.0; self.exp_meta = 0.0; self.exp_anim = False; self.toque = 0.0
+            self.pos = None; self.botones = {}; self.pulsado = None; self.pulso_t = 0.0
+            self.eh = 118.0; self.eh_meta = 118.0                # alto abierta: 118 sin barra de tiempo, EXP_H con barra
+            self.pango_tit = Pango.FontDescription("Cantarell Bold 12")
+            self.pango_art = Pango.FontDescription("Cantarell 10")
+            self.pango_tie = Pango.FontDescription("JetBrains Mono 9")
+            self.pango_t = Pango.FontDescription("JetBrains Mono Bold 13")
+            self.pango_m = Pango.FontDescription("Cantarell Bold 11")
+            self.set_default_size(WMAX, WIN_H); self.set_size_request(WMAX, WIN_H)
+            self.connect("draw", self.on_draw); self.connect("button-press-event", self.on_click)
+            self.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
+            self.connect("realize", self.on_realize); self.connect("map-event", self.on_map)
+            self.actualizar_hora()
+            self.mover()
+
+        # ---- posicion y reserva de espacio arriba ----
+        def mover(self):
+            try:
+                d = Gdk.Display.get_default(); m = d.get_primary_monitor() or d.get_monitor(0); g = m.get_geometry()
+                self.mx, self.my, self.mw_pant = g.x, g.y, g.width
+            except Exception:
+                self.mx, self.my, self.mw_pant = 0, 0, self.get_screen().get_width()
+            self.x0 = self.mx + (self.mw_pant - WMAX) // 2
+            self.move(self.x0, self.my)
+
+        def on_realize(self, *_):
+            self.mover()
+            try: self.get_screen().connect("monitors-changed", lambda *_: GLib.timeout_add(800, self._reubicar))
+            except Exception: pass
+        def _reubicar(self):
+            # UMBRA: cambio la resolucion o se conecto/desconecto una pantalla: la pastilla se recoloca y reserva su espacio otra vez
+            try: self.mover(); self.reservar(); self.actualizar_entrada(); self.queue_draw()
+            except Exception as e: log("reubicar: %r" % e)
+            return False
+        def on_map(self, *_):
+            GLib.timeout_add(300, self.reservar); return False
+        def reservar(self):
+            """pide al gestor de ventanas que las demas no se metan debajo (con xprop, sin dependencias raras)"""
+            try:
+                xid = self.get_window().get_xid() if GdkX11 else None
+                if xid:
+                    top = self.my + WIN_H; v = "0,0,%d,0,0,0,0,0,%d,%d,0,0" % (top, self.x0, self.x0 + WMAX)
+                    subprocess.run(["xprop", "-id", str(xid), "-f", "_NET_WM_STRUT_PARTIAL", "32c", "-set", "_NET_WM_STRUT_PARTIAL", v], timeout=3, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    subprocess.run(["xprop", "-id", str(xid), "-f", "_NET_WM_STRUT", "32c", "-set", "_NET_WM_STRUT", "0,0,%d,0" % top], timeout=3, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                else: log("sin xid: no se reservo el espacio de arriba")
+            except Exception as e: log("reservar: %r" % e)
+            self.actualizar_entrada(); return False
+
+        # ---- datos ----
+        def actualizar_hora(self):
+            self.hora = _hora_umbra(); self.estilo = reloj.estilo() if reloj else "normal"
+            if self.estilo != "normal":
+                try: self.tw = int(math.ceil(reloj.medir(cairo.Context(cairo.ImageSurface(cairo.FORMAT_ARGB32, 8, 8)), self.estilo, H, doce="M" in self.hora))); return self.hora
+                except Exception as e: log("reloj: %r" % e); self.estilo = "normal"
+            lay = self.crear_layout(self.hora, self.pango_t); self.tw = lay.get_pixel_size()[0]
+            return self.hora
+        def crear_layout(self, txt, fd):
+            lay = self.create_pango_layout(txt); lay.set_font_description(fd); return lay
+
+        def tick_hora(self):
+            self.actualizar_hora(); self.queue_draw()
+            GLib.timeout_add_seconds(max(1, 60 - time.localtime().tm_sec), self.tick_hora); return False
+
+        def poner_musica(self, txt):
+            txt = recortar(txt) if txt else None
+            if txt == self.musica: return False
+            if txt:
+                self.mw = self.crear_layout("♪ " + txt, self.pango_m).get_pixel_size()[0]; self.musica = txt
+            else: self.musica = None
+            self.meta = 1.0 if self.musica else 0.0; self.animar(); return False
+
+        def animar(self):
+            if not self.anim: self.anim = True; GLib.timeout_add(16, self.paso)
+        def paso(self):
+            d = self.meta - self.prog
+            if abs(d) < 0.004: self.prog = self.meta; self.anim = False; self.actualizar_entrada(); self.queue_draw(); return False
+            self.prog += d * 0.14 if d > 0 else d * 0.18   # entra un poco mas lento de lo que sale
+            self.actualizar_entrada(); self.queue_draw(); return True
+
+        # ---- dibujo ----
+        def geom(self):
+            pw, _a = anchos(self.tw, self.mw, self.prog)
+            if self.exp > 0.001: pw = pw + (max(pw, EXP_W) - pw) * ease(self.exp)
+            return pw, (WMAX - pw) / 2
+        def alto(self):
+            return H + (self.eh - H) * ease(self.exp)
+
+        # ---- isla abierta: controles de musica ----
+        def poner_info(self, info):
+            self.info = info
+            if not info and self.exp_meta > 0: self.cerrar()
+            self.queue_draw(); return False
+        def expandir(self):
+            self.exp_meta = 1.0; self.toque = time.monotonic(); self.pos = None; self.leer_posicion()
+            if not getattr(self, "_reloj_exp", None): self._reloj_exp = GLib.timeout_add(1000, self.tick_exp)
+            self.animar_exp()
+        def cerrar(self):
+            self.exp_meta = 0.0; self.animar_exp()
+        def animar_exp(self):
+            if not self.exp_anim: self.exp_anim = True; GLib.timeout_add(16, self.paso_exp)
+        def paso_exp(self):
+            d = self.exp_meta - self.exp; dh = self.eh_meta - self.eh
+            if abs(d) < 0.004: self.exp = self.exp_meta
+            else: self.exp += d * (0.20 if d > 0 else 0.24)
+            if abs(dh) < 0.5: self.eh = self.eh_meta
+            else: self.eh += dh * 0.25
+            self.exp_anim = not (self.exp == self.exp_meta and self.eh == self.eh_meta)
+            hh = int(GAP_TOP + self.alto() + 6)
+            if hh != getattr(self, "_hh", None):                 # la ventana crece/encoge con la isla
+                self._hh = hh; self.set_size_request(WMAX, max(WIN_H, hh)); self.resize(WMAX, max(WIN_H, hh))
+            self.actualizar_entrada(); self.queue_draw()
+            return self.exp_anim
+        def tick_exp(self):
+            if self.exp_meta <= 0 and self.exp <= 0.001: self._reloj_exp = None; return False
+            if time.monotonic() - self.toque > EXP_SEG: self.cerrar()
+            self.leer_posicion(); return True
+        def leer_posicion(self):
+            def hilo():
+                try:
+                    o = subprocess.run(["playerctl", "metadata", "--format", "{{position}}\t{{mpris:length}}"], capture_output=True, text=True, timeout=2).stdout.strip()
+                    p, _, l = o.partition("\t"); p, l = int(p or 0), int(l or 0)
+                    if l <= 0: l = int((self.info or {}).get("len") or 0)    # a veces la duracion solo llega por el flujo de eventos
+                    GLib.idle_add(self._poner_pos, (p / 1e6, l / 1e6) if (l > 0 or p > 0) else None)
+                except Exception: GLib.idle_add(self._poner_pos, None)
+            threading.Thread(target=hilo, daemon=True).start()
+        def _poner_pos(self, v):
+            self.pos = v; self.pos_t = time.monotonic()
+            meta = float(EXP_H) if v else 118.0                  # sin tiempo: la isla abierta se achica
+            if meta != self.eh_meta: self.eh_meta = meta; self.animar_exp()
+            self.queue_draw(); return False
+        def accion(self, cual):
+            self.toque = time.monotonic(); self.pulsado = cual; self.pulso_t = time.monotonic()
+            subprocess.Popen(["playerctl", cual], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if cual == "play-pause" and self.info:
+                self.info = dict(self.info, st="Paused" if self.info.get("st") == "Playing" else "Playing")
+            GLib.timeout_add(250, lambda: (setattr(self, "pulsado", None), self.queue_draw(), False)[2])
+            GLib.timeout_add(400, lambda: (self.leer_posicion(), False)[1])
+            self.queue_draw()
+        def compositor(self, *_):
+            scr = self.get_screen(); self.componiendo = bool(scr.get_rgba_visual()) and scr.is_composited(); self.actualizar_entrada(); self.queue_draw()
+        def actualizar_entrada(self):
+            """solo la pastilla recibe clics; el resto de la ventana deja pasar todo"""
+            try:
+                w = self.get_window()
+                if not w: return
+                pw, px = self.geom()
+                w.input_shape_combine_region(cairo.Region(cairo.RectangleInt(int(px), GAP_TOP, int(pw), int(self.alto()))), 0, 0)
+                if self.componiendo: w.shape_combine_region(None, 0, 0)
+                else:                                                # sin transparencias (Modo juego): la ventana se recorta a la forma de la pastilla, sin caja alrededor
+                    hh = self.alto(); r = H / 2.0 + (24 - H / 2.0) * ease(self.exp); sf = cairo.ImageSurface(cairo.FORMAT_A1, WMAX, int(max(WIN_H, hh + GAP_TOP + 4))); c = cairo.Context(sf)
+                    x0, y0, x1, y1 = px - 1, GAP_TOP - 1, px + pw + 1, GAP_TOP + hh + 1
+                    for cx, cy, a in ((x1 - r, y0 + r, -.5), (x1 - r, y1 - r, 0), (x0 + r, y1 - r, .5), (x0 + r, y0 + r, 1)): c.arc(cx, cy, r, a * math.pi, (a + .5) * math.pi)
+                    c.close_path(); c.fill(); sf.flush(); w.shape_combine_region(Gdk.cairo_region_create_from_surface(sf), 0, 0)
+            except Exception as e: log("entrada: %r" % e)
+        def on_click(self, _w, ev):
+            if ev.button != 1: return True
+            if self.exp_meta > 0:                               # abierta: botones, o tocar arriba para cerrar
+                for cual, (bx, by, br) in self.botones.items():
+                    if (ev.x - bx) ** 2 + (ev.y - by) ** 2 <= (br + 8) ** 2: self.accion(cual); return True
+                self.cerrar(); return True
+            if self.info or self.musica: self.expandir()          # cerrada con musica: se abre
+            return True
+        def on_draw(self, _w, cr):
+            cr.set_operator(cairo.OPERATOR_SOURCE)
+            if self.componiendo: cr.set_source_rgba(0, 0, 0, 0)
+            else: cr.set_source_rgb(0.04, 0.07, 0.19)
+            cr.paint(); cr.set_operator(cairo.OPERATOR_OVER)
+            pw, px = self.geom(); _pw2, alfa = anchos(self.tw, self.mw, self.prog); y = GAP_TOP
+            e = ease(self.exp); hh = self.alto(); r = H / 2.0 + (24 - H / 2.0) * e
+            def pastilla():
+                cr.new_sub_path(); cr.arc(px + pw - r, y + r, r, -math.pi / 2, 0); cr.arc(px + pw - r, y + hh - r, r, 0, math.pi / 2)
+                cr.arc(px + r, y + hh - r, r, math.pi / 2, math.pi); cr.arc(px + r, y + r, r, math.pi, 3 * math.pi / 2); cr.close_path()
+            pastilla(); cr.set_source_rgba(*_ac("fondo", 0.88 + 0.08 * e)); cr.fill_preserve()
+            cr.set_source_rgba(*_ac("borde", 0.65)); cr.set_line_width(1.4); cr.stroke()
+            if e > 0.02:
+                self.dibujar_abierta(cr, px, y, pw, hh, e)
+                if e > 0.5: return False
+                alfa = alfa * (1 - e * 2)
+            # hora: siempre pegada al margen izquierdo de la pastilla (al crecer, "se mueve" a la izquierda)
+            if self.estilo != "normal": reloj.pintar(cr, self.estilo, px + PADX, y, H, None, _ac("borde")[:3], _ac("claro")[:3], doce="M" in self.hora)
+            else:
+                lt = self.crear_layout(self.hora, self.pango_t); cr.set_source_rgba(0.918, 0.957, 1.0, 1.0)
+                cr.move_to(px + PADX, y + (H - lt.get_pixel_size()[1]) / 2.0); PangoCairo.show_layout(cr, lt)
+            if self.musica and alfa > 0.01:
+                lm = self.crear_layout("♪ " + self.musica, self.pango_m); cr.set_source_rgba(*_ac("claro", alfa))
+                desl = (1 - alfa) * 14
+                cr.move_to(px + PADX + self.tw + SEP + desl, y + (H - lm.get_pixel_size()[1]) / 2.0); PangoCairo.show_layout(cr, lm)
+            return False
+
+        def dibujar_abierta(self, cr, px, y, pw, hh, e):
+            a = max(0.0, (e - 0.45) / 0.55)                     # el contenido aparece cuando ya se abrio
+            if a <= 0: self.botones = {}; return
+            info = self.info or {"st": "Playing", "art": "", "tit": self.musica or ""}
+            x0 = px + 22; ancho = pw - 44
+            # caratula: cuadrito con degradado de acento y una nota
+            g = cairo.LinearGradient(x0, y + 16, x0 + 46, y + 62)
+            g.add_color_stop_rgba(0, *_ac("borde", a)); g.add_color_stop_rgba(1, *_ac("claro", a * 0.85))
+            cr.new_sub_path(); rr = 10
+            cr.arc(x0 + 46 - rr, y + 16 + rr, rr, -math.pi / 2, 0); cr.arc(x0 + 46 - rr, y + 62 - rr, rr, 0, math.pi / 2)
+            cr.arc(x0 + rr, y + 62 - rr, rr, math.pi / 2, math.pi); cr.arc(x0 + rr, y + 16 + rr, rr, math.pi, 3 * math.pi / 2); cr.close_path()
+            cr.set_source(g); cr.fill()
+            ln = self.crear_layout("♪", Pango.FontDescription("Cantarell Bold 18")); cr.set_source_rgba(1, 1, 1, a)
+            lw_, lh_ = ln.get_pixel_size(); cr.move_to(x0 + 23 - lw_ / 2, y + 39 - lh_ / 2); PangoCairo.show_layout(cr, ln)
+            # titulo y artista
+            tx = x0 + 60; tw_ = ancho - 60
+            lt = self.crear_layout(info.get("tit") or "Sin título", self.pango_tit); lt.set_width(int(tw_ * Pango.SCALE)); lt.set_ellipsize(Pango.EllipsizeMode.END)
+            cr.set_source_rgba(0.95, 0.97, 1.0, a); cr.move_to(tx, y + 18); PangoCairo.show_layout(cr, lt)
+            la = self.crear_layout(info.get("art") or "", self.pango_art); la.set_width(int(tw_ * Pango.SCALE)); la.set_ellipsize(Pango.EllipsizeMode.END)
+            cr.set_source_rgba(*_ac("claro", a)); cr.move_to(tx, y + 42); PangoCairo.show_layout(cr, la)
+            # progreso
+            by = y + 78
+            if self.pos:
+                p, l = self.pos
+                if info.get("st") == "Playing": p = p + (time.monotonic() - getattr(self, "pos_t", time.monotonic()))
+                if l: p = min(l, p)
+                f = max(0.0, min(1.0, p / l)) if l else 0
+                cr.set_source_rgba(1, 1, 1, 0.16 * a); cr.rectangle(x0, by, ancho, 4); cr.fill()
+                cr.set_source_rgba(*_ac("claro", a)); cr.rectangle(x0, by, ancho * f, 4); cr.fill()
+                if l: cr.arc(x0 + ancho * f, by + 2, 5, 0, 2 * math.pi); cr.fill()
+                mm = lambda s_: "%d:%02d" % (int(s_) // 60, int(s_) % 60)
+                for txt, al in ((mm(p), 0), (mm(l) if l else "--:--", 1)):
+                    lq = self.crear_layout(txt, self.pango_tie); w_q = lq.get_pixel_size()[0]
+                    cr.set_source_rgba(0.85, 0.9, 1.0, 0.75 * a); cr.move_to(x0 + (ancho - w_q) * al, by + 8); PangoCairo.show_layout(cr, lq)
+            # botones: anterior, pausa/reproducir, siguiente (dibujados, no dependen de la fuente)
+            cy = y + hh - 30; cx = px + pw / 2; sep = 74
+            self.botones = {"previous": (cx - sep, cy, 18), "play-pause": (cx, cy, 24), "next": (cx + sep, cy, 18)}
+            for cual, (bx, by_, br) in self.botones.items():
+                apretado = self.pulsado == cual
+                if cual == "play-pause":
+                    cr.set_source_rgba(*_ac("borde", a)); cr.arc(bx, by_, br * (0.92 if apretado else 1.0), 0, 2 * math.pi); cr.fill()
+                elif apretado:
+                    cr.set_source_rgba(*_ac("borde", 0.45 * a)); cr.arc(bx, by_, br, 0, 2 * math.pi); cr.fill()
+                cr.set_source_rgba(1, 1, 1, a)
+                if cual == "play-pause":
+                    if info.get("st") == "Playing":
+                        cr.rectangle(bx - 7, by_ - 8, 5, 16); cr.rectangle(bx + 2, by_ - 8, 5, 16); cr.fill()
+                    else:
+                        cr.move_to(bx - 5, by_ - 9); cr.line_to(bx + 9, by_); cr.line_to(bx - 5, by_ + 9); cr.close_path(); cr.fill()
+                else:
+                    s_ = 1 if cual == "next" else -1
+                    for k in (0, 1):
+                        ox = bx + s_ * (k * 8 - 6)
+                        cr.move_to(ox - s_ * 6, by_ - 7); cr.line_to(ox + s_ * 4, by_); cr.line_to(ox - s_ * 6, by_ + 7); cr.close_path(); cr.fill()
+                    cr.rectangle(bx + s_ * 7 - 1.5, by_ - 7, 3, 14); cr.fill()
+
+    win = Isla()
+    win.show_all()
+    win.tick_hora_id = GLib.timeout_add_seconds(max(1, 60 - time.localtime().tm_sec), win.tick_hora)
+    def _vigia_hora(st={"m": None}):
+        # si cambia el formato 12/24 en Ajustes, la pastilla se actualiza en ~2 s sin esperar al minuto
+        m = []                                                  # y si cambia el estilo del reloj, tambien
+        for a in ("hora.conf", "reloj-estilo"):
+            try: m.append(os.path.getmtime(os.path.expanduser("~/.config/umbra/" + a)))
+            except Exception: m.append(0)
+        if st["m"] is not None and m != st["m"]:
+            try: win.actualizar_hora(); win.actualizar_entrada(); win.queue_draw()
+            except Exception as e: log("vigia_hora: %r" % e)
+        st["m"] = m; return True
+    GLib.timeout_add_seconds(2, _vigia_hora)
+    GLib.timeout_add_seconds(2, _acento_tick, win)      # los colores siguen al fondo de pantalla
+
+    # ---- pantalla completa: la pastilla se esconde sola y vuelve al salir ----
+    def vigilar_completa():
+        try:
+            a = win.get_screen().get_active_window()
+            full = bool(a and (a.get_state() & Gdk.WindowState.FULLSCREEN))
+        except Exception: full = False
+        if full and win.get_visible(): win.hide()
+        elif not full and not win.get_visible(): win.show(); win.mover()
+        return True
+    GLib.timeout_add(700, vigilar_completa)
+
+    # ---- musica: un flujo de eventos de playerctl (no consulta cada pocos segundos) ----
+    def estado_prueba():
+        try:
+            t = open(PRUEBA).read().strip()
+            return t or None
+        except Exception: return None
+    estado = {"playerctl": None, "prueba": None}
+    def aplicar():
+        txt = estado["prueba"] or estado["playerctl"]
+        GLib.idle_add(win.poner_musica, txt); return False
+    def vigilar_prueba():
+        p = estado_prueba()
+        if p != estado["prueba"]:
+            estado["prueba"] = p; aplicar()
+            art_, _, tit_ = (p or "").partition(" - ")
+            GLib.idle_add(win.poner_info, {"st": "Playing", "art": art_.strip() if tit_ else "", "tit": (tit_ or art_).strip()} if p else None)
+        return True
+    GLib.timeout_add_seconds(2, vigilar_prueba)
+    def hilo_musica():
+        pausa = 2
+        while True:
+            try:
+                p = subprocess.Popen(["playerctl", "--follow", "metadata", "--format", "{{status}}\t{{artist}} - {{title}}\t{{artist}}\t{{title}}\t{{mpris:length}}"],
+                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True)
+                for linea in p.stdout:
+                    st, _, resto = linea.rstrip("\n").partition("\t")
+                    tit, _, resto = resto.partition("\t"); art_, _, resto = resto.partition("\t"); tit_, _, len_ = resto.partition("\t")
+                    estado["playerctl"] = tit.strip(" -") if st == "Playing" and tit.strip(" -") else None
+                    info = {"st": st, "art": art_.strip(), "tit": tit_.strip(), "len": int(len_) if len_.strip().isdigit() else 0} if st in ("Playing", "Paused") and (tit_.strip() or art_.strip()) else None
+                    GLib.idle_add(win.poner_info, info)
+                    aplicar(); pausa = 2
+                p.wait()
+            except FileNotFoundError:
+                log("playerctl no esta instalado: la isla solo muestra la hora"); return
+            except Exception as e: log("musica: %r" % e)
+            estado["playerctl"] = None; aplicar(); time.sleep(pausa); pausa = min(pausa * 2, 60)
+    threading.Thread(target=hilo_musica, daemon=True).start()
+
+    # ---- control ----
+    try: open(PIDF, "w").write(str(os.getpid()))
+    except Exception: pass
+    def salir(*_):
+        try: os.remove(PIDF)
+        except Exception: pass
+        Gtk.main_quit(); return True
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, salir)
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, salir)
+    Gtk.main()
+    return 0
+
+if __name__ == "__main__":
+    try: sys.exit(main())
+    except Exception:
+        import traceback; log("fallo: " + traceback.format_exc()); sys.exit(1)

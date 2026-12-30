@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN" "http://www.freedesktop.org/standards/PolicyKit/1.0/policyconfig.dtd">
+<policyconfig>
+  <vendor>UMBRA OS</vendor>
+  <action id="org.umbra.reparar">
+    <description>Reparar e instalar actualizaciones</description>
+    <message>UMBRA necesita tu contraseña para reparar las actualizaciones</message>
+    <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin_keep</allow_active></defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/sbin/umbra-reparar</annotate>
+  </action>
+</policyconfig>

@@ -1,0 +1,1399 @@
+#!/usr/bin/env python3
+# Ajustes de UMBRA OS: fondo de pantalla, pantalla y brillo, raton/touchpad, apariencia, barras y menu, acerca de y creditos.
+# Una sola ventana (si ya esta abierta, solo se trae al frente). Cada pagina se arma sola: si una falla, las demas siguen.
+import os, re, sys, glob, json, shutil, subprocess, threading, time, traceback, secrets, urllib.request
+import gi
+gi.require_version("Gtk", "3.0"); gi.require_version("Gdk", "3.0")
+from gi.repository import Gtk, Gdk, GLib, GdkPixbuf, Gio
+
+import sys as _sy; _sy.path.insert(0, "/usr/local/lib/umbra")
+try: from umbra_color import tinta, color3
+except Exception:                                  # sin el modulo de color: azul UMBRA de siempre
+    def tinta(p, css): p.load_from_data(css if isinstance(css, bytes) else css.encode())
+    def color3(c): return tuple(c)
+
+for _d in ("/usr/sbin", "/sbin"):
+    if _d not in os.environ.get("PATH", "").split(":"): os.environ["PATH"] = os.environ.get("PATH", "") + ":" + _d
+HOME = os.path.expanduser("~"); CONF = os.path.join(HOME, ".config/umbra")
+os.makedirs(CONF, exist_ok=True)
+LOGO = "/usr/share/umbra/umbra-logo-celeste.png"
+ICONO = "/usr/share/umbra/ajustes.png"      # la manta con llave
+CREDITOS = "/usr/share/umbra/creditos.txt"
+
+# ---------------------------------------------------------------- utilidades ----
+def run(args, timeout=4):
+    try: return subprocess.run(args, capture_output=True, text=True, timeout=timeout, env=dict(os.environ, LC_ALL="C")).stdout
+    except Exception: return ""
+
+def lanzar(args):
+    try: subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except Exception as e: print("umbra-ajustes:", args, e, file=sys.stderr)
+
+def tiene(cmd): return shutil.which(cmd) is not None
+
+def xq(canal, prop, valor=None, tipo=None):
+    """xfconf-query: lee (valor=None) o escribe (creando la propiedad si no existe)."""
+    if valor is None: return run(["xfconf-query", "-c", canal, "-p", prop]).strip()
+    r = subprocess.run(["xfconf-query", "-c", canal, "-p", prop, "-s", str(valor)], capture_output=True)
+    if r.returncode != 0 and tipo: subprocess.run(["xfconf-query", "-c", canal, "-p", prop, "-n", "-t", tipo, "-s", str(valor)], capture_output=True)
+
+def leer(arch, defecto=""):
+    try: return open(os.path.join(CONF, arch)).read().strip()
+    except Exception: return defecto
+
+def escribir(arch, valor):
+    try: open(os.path.join(CONF, arch), "w").write(str(valor) + "\n")
+    except Exception: pass
+
+CSS = """
+window#ajustes { background-color: rgba(11,19,48,@OP@); }
+#lateral { background-color: rgba(0,6,24,0.28); border-right: 1px solid #1d2f6b; }
+viewport, stack, .view { background: transparent; }
+entry { background-color: #14214d; border: 1px solid #1d2f6b; border-radius: 10px; color: #EAF4FF; padding: 8px 10px; caret-color: #7DD3FC; }
+entry:focus { border-color: #2F6BFF; }
+.entrada { background-color: #14214d; border: 1px solid #1d2f6b; border-radius: 10px; }
+.entrada textview, .entrada text { background-color: transparent; color: #EAF4FF; }
+checkbutton label { color: #EAF4FF; }
+expander label { color: #7DD3FC; }
+#lateral list { background-color: transparent; }
+#lateral row { background: transparent; border-radius: 12px; padding: 4px; margin: 2px 8px; }
+#lateral row:hover { background-color: #14214d; }
+#lateral row:selected { background-image: linear-gradient(to bottom, #3f7bff, #2253d8); }
+#lateral label { color: #EAF4FF; font-size: 13px; }
+#contenido { background: transparent; }
+label { color: #EAF4FF; }
+.titulo { font-size: 20px; font-weight: bold; }
+.gran { font-size: 28px; font-weight: bold; }
+.sec { color: #7DD3FC; font-size: 11px; font-weight: bold; }
+.sub { color: #9fb4d9; font-size: 12px; }
+.tarjeta { background: transparent; border: none; border-bottom: 1px solid #16275a; border-radius: 0; }
+button { background-image: none; box-shadow: none; text-shadow: none; }
+button.seg { background-color: #14214d; border: 1px solid #1d2f6b; border-radius: 10px; padding: 6px 12px; color: #EAF4FF; }
+button.seg:hover { border-color: #2F6BFF; }
+button.seg.on { background-image: linear-gradient(to bottom, #3f7bff, #2253d8); border-color: #7DD3FC; color: #FFFFFF; font-weight: bold; }
+button.primario { background-image: linear-gradient(to bottom, #3f7bff, #2253d8); border: 1px solid #7DD3FC; border-radius: 10px; padding: 7px 16px; color: #FFFFFF; font-weight: bold; }
+button.fondo { background-color: #101b42; border: 2px solid #1d2f6b; border-radius: 12px; padding: 6px; }
+button.fondo:hover { border-color: #2F6BFF; }
+button.fondo.on { border-color: #7DD3FC; background-color: #17306e; }
+scale trough { background-color: #1d2f6b; border-radius: 6px; min-height: 8px; border: none; }
+scale highlight { background-image: linear-gradient(to right, #2F6BFF, #EAF4FF); border-radius: 6px; border: none; min-height: 8px; }
+scale slider { background-color: #EAF4FF; background-image: none; border-radius: 50%; min-width: 18px; min-height: 18px; margin: -6px; border: none; }
+switch { background-color: #1d2f6b; border-radius: 14px; border: none; }
+switch:checked { background-color: #2F6BFF; }
+switch slider { background-color: #EAF4FF; border-radius: 50%; border: none; }
+combobox button, combobox box button { background-color: #14214d; border: 1px solid #1d2f6b; border-radius: 10px; color: #EAF4FF; padding: 4px 10px; }
+scrolledwindow { background: transparent; }
+scrollbar slider { background: #2F6BFF; border-radius: 6px; min-width: 6px; min-height: 30px; }
+scrollbar trough { background: transparent; }
+textview, textview text { background: transparent; color: #EAF4FF; }
+.s-cod { font-family: "JetBrains Mono", monospace; font-size: 19px; font-weight: bold; color: #7DD3FC; }
+messagedialog, messagedialog box { background-color: #0B1330; background-image: none; }
+messagedialog .dialog-action-area button { background-color: #14214d; border: 1px solid #1d2f6b; border-radius: 10px; margin: 6px; padding: 8px 14px; color: #EAF4FF; }
+messagedialog .dialog-action-area button:hover, messagedialog .dialog-action-area button:focus { border-color: #7DD3FC; }
+"""
+
+try: import pagina_salud as _ps; CSS += _ps.CSS
+except Exception as _e: print("umbra-ajustes: salud", _e, file=sys.stderr)
+
+def opacidad_guardada():
+    v = leer("ajustes-opacidad", "90"); return int(v) if v.isdigit() else 90
+
+def etiqueta(texto, clase=None, xalign=0.0, wrap=False):
+    l = Gtk.Label(label=texto, xalign=xalign)
+    if clase: l.get_style_context().add_class(clase)
+    if wrap: l.set_line_wrap(True); l.set_max_width_chars(60)
+    return l
+
+def tarjeta(*hijos):
+    c = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin_top=4, margin_bottom=16, margin_start=0, margin_end=0); c.get_style_context().add_class("tarjeta")
+    for h in hijos: c.pack_start(h, False, False, 0)
+    return c
+
+def fila(titulo, subtitulo, control):
+    f = Gtk.Box(spacing=12)
+    v = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2); v.pack_start(etiqueta(titulo), False, False, 0)
+    if subtitulo: v.pack_start(etiqueta(subtitulo, "sub", wrap=True), False, False, 0)
+    f.pack_start(v, True, True, 0); control.set_valign(Gtk.Align.CENTER); f.pack_end(control, False, False, 0)
+    return f
+
+def segmentado(opciones, actual, cb):
+    caja = Gtk.Box(spacing=6); botones = {}
+    def marcar(k):
+        for kk, b in botones.items():
+            c = b.get_style_context(); (c.add_class if kk == k else c.remove_class)("on")
+    for clave, texto in opciones:
+        b = Gtk.Button(label=texto); b.get_style_context().add_class("seg"); b.set_relief(Gtk.ReliefStyle.NONE)
+        def click(_b, k=clave): marcar(k); cb(k)
+        b.connect("clicked", click); caja.pack_start(b, False, False, 0); botones[clave] = b
+    marcar(actual); return caja
+
+def deslizador(minimo, maximo, paso, valor, cb, ancho=240, retardo=120):
+    e = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, minimo, maximo, paso); e.set_draw_value(False); e.set_value(valor); e.set_size_request(ancho, 28)
+    estado = {"t": None}
+    def cambio(*_):
+        if estado["t"]: GLib.source_remove(estado["t"])
+        estado["t"] = GLib.timeout_add(retardo, lambda: (estado.update(t=None), cb(e.get_value()), False)[2])
+    e.connect("value-changed", cambio); return e
+
+def interruptor(activo, cb):
+    s = Gtk.Switch(); s.set_active(bool(activo))
+    s.connect("state-set", lambda sw, st: (cb(st), False)[1]); return s
+
+def pagina(titulo):
+    caja = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14, margin=24)
+    caja.pack_start(etiqueta(titulo, "titulo"), False, False, 0)
+    return caja
+
+def desplazable(caja):
+    sw = Gtk.ScrolledWindow(); sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC); sw.add(caja); return sw
+
+# ---------------------------------------------------------------- pantalla (xrandr) ----
+def parse_xrandr(txt):
+    sal = []; act = None
+    for l in txt.splitlines():
+        m = re.match(r"^(\S+) (connected|disconnected)(?: (primary))?(?: (\d+)x(\d+)\+(-?\d+)\+(-?\d+)(?: \(0x[0-9a-f]+\))?(?: (left|right|inverted)\b)?)?", l)
+        if m:
+            g = tuple(int(m.group(i)) for i in (4, 5, 6, 7)) if m.group(4) else None
+            act = dict(nombre=m.group(1), conectada=m.group(2) == "connected", primaria=bool(m.group(3)), geom=g, modos=[], actual=None, hz={}, hz_actual=None, rot=m.group(8) or "normal"); sal.append(act); continue
+        m = re.match(r"^\s+(\d+)x(\d+)\S*\s+(.*)$", l)
+        if m and act is not None:
+            wh = (int(m.group(1)), int(m.group(2)))
+            if wh not in act["modos"]: act["modos"].append(wh)
+            if "*" in m.group(3): act["actual"] = wh
+            if re.match(r"^\s+\d+x\d+\s", l):                       # los modos entrelazados (1080i) no se ofrecen
+                for t, act_ in re.findall(r"(\d+\.\d+)\s*(\*?)", m.group(3)):
+                    act["hz"].setdefault(wh, []).append(t)
+                    if act_: act["hz_actual"] = t
+    return sal
+
+def lista_hz(s, wh):
+    """[(valor para xrandr, texto)] de mas a menos; 59.94 y 60.00 son lo mismo para una persona: se deja uno"""
+    vistos = {}
+    for t in s["hz"].get(wh, []):
+        n = round(float(t))
+        if n not in vistos or (wh == s["actual"] and t == s["hz_actual"]): vistos[n] = t
+    return [(vistos[n], "%d Hz" % n) for n in sorted(vistos, reverse=True)]
+
+def guardar_pantalla(s, modo, hz, rot):
+    """lo que la persona confirmo se guarda para el proximo inicio de sesion (lo pone umbra-pantallas)"""
+    import json
+    f = os.path.join(CONF, "pantalla.json")
+    try: d = json.load(open(f)); d = d if isinstance(d, dict) else {}
+    except Exception: d = {}
+    d[s["nombre"]] = dict(modo=modo, hz=hz, rot=rot, edid=run(["umbra-pantallas", "edid", s["nombre"]], 6).strip())
+    try:
+        os.makedirs(CONF, exist_ok=True); json.dump(d, open(f + ".tmp", "w"), indent=1); os.replace(f + ".tmp", f)
+    except Exception: pass
+
+def backlight():
+    for d in glob.glob("/sys/class/backlight/*"):
+        try: return os.path.basename(d), int(open(d + "/brightness").read()), max(1, int(open(d + "/max_brightness").read()))
+        except Exception: continue
+    return None
+
+def brillo_actual(salidas):
+    bl = backlight()
+    if bl: return dict(tipo="hw", nombre=bl[0], max=bl[2], pct=round(bl[1] * 100 / bl[2]))
+    if not salidas: return None
+    txt = run(["xrandr", "--verbose"], 5); br = None; cur = None
+    for l in txt.splitlines():
+        m = re.match(r"^(\S+) connected", l)
+        if m: cur = m.group(1); continue
+        if cur == salidas[0]["nombre"]:
+            m = re.match(r"^\s+Brightness:\s*([\d.]+)", l)
+            if m: br = float(m.group(1)); break
+    return dict(tipo="sw", outs=[s["nombre"] for s in salidas], pct=round((br if br is not None else 1.0) * 100))
+
+def poner_brillo(b, pct):
+    if b["tipo"] == "hw":
+        val = max(1, round(b["max"] * max(5, pct) / 100))
+        lanzar(["busctl", "call", "org.freedesktop.login1", "/org/freedesktop/login1/session/auto", "org.freedesktop.login1.Session", "SetBrightness", "ssu", "backlight", b["nombre"], str(val)])
+    else:
+        args = ["xrandr"]
+        for o in b["outs"]: args += ["--output", o, "--brightness", "%.2f" % (max(30, pct) / 100.0)]
+        lanzar(args)
+
+# ---------------------------------------------------------------- fondo de pantalla ----
+CARPETAS_FONDOS = ["/usr/share/umbra/fondos", "/usr/share/backgrounds/umbra", os.path.join(HOME, ".local/share/umbra/fondos"), os.path.join(HOME, "Pictures"), os.path.join(HOME, "Imágenes")]
+EXT = (".png", ".jpg", ".jpeg", ".webp")
+
+def listar_fondos():
+    vistos, res = set(), []
+    for d in CARPETAS_FONDOS:
+        for f in sorted(glob.glob(os.path.join(d, "*"))):
+            if f.lower().endswith(EXT) and os.path.isfile(f) and f not in vistos and "login" not in os.path.basename(f).lower():
+                vistos.add(f); res.append(f)
+    return res
+
+def fondo_actual():
+    con = ["/monitor%s/" % s["nombre"] for s in sorted((s for s in parse_xrandr(run(["xrandr", "--query"])) if s["conectada"]), key=lambda s: not s.get("primaria"))]
+    def peso(p): return ("/workspace" not in p, next((i for i, c in enumerate(con) if c in p), len(con)), "/workspace0/" not in p, p)      # primero la pantalla que se ve
+    for l in sorted(run(["xfconf-query", "-c", "xfce4-desktop", "-l"]).splitlines(), key=peso):
+        if l.endswith("/last-image"):
+            v = run(["xfconf-query", "-c", "xfce4-desktop", "-p", l]).strip()
+            if v: return v
+    return ""
+
+def poner_fondo(ruta, estilo=None):
+    props = [l for l in run(["xfconf-query", "-c", "xfce4-desktop", "-l"]).splitlines() if l.endswith("/last-image")]
+    salidas = [s["nombre"] for s in parse_xrandr(run(["xrandr", "--query"])) if s["conectada"]]
+    for n in ["monitor0"] + ["monitor" + s for s in salidas]:
+        p = "/backdrop/screen0/%s/workspace0/last-image" % n
+        if p not in props: props.append(p)
+    for p in props: xq("xfce4-desktop", p, ruta, "string")
+    if estilo is not None:
+        for p in props:
+            q = p.rsplit("/", 1)[0] + "/image-style"; xq("xfce4-desktop", q, estilo, "int")
+        # el estilo de color de fondo tambien debe estar en "imagen" (1 = solido, 0 = ninguno): lo dejamos como este
+    lanzar(["xfdesktop", "--reload"])
+
+ESTILOS = [(5, "Zoom (llena la pantalla)"), (4, "Ajustar"), (3, "Estirar"), (1, "Centrar"), (2, "Mosaico")]
+
+class PaginaFondo(Gtk.Box):
+    def __init__(self, ventana):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=14, margin=24)
+        self.v = ventana; self.botones = {}
+        self.pack_start(etiqueta("Fondo de pantalla", "titulo"), False, False, 0)
+        self.pack_start(etiqueta("Toca una imagen para ponerla de fondo. Cambia al instante.", "sub"), False, False, 0)
+        fila_ctl = Gtk.Box(spacing=10)
+        self.estilo = Gtk.ComboBoxText()
+        for k, t in ESTILOS: self.estilo.append(str(k), t)
+        self.estilo.set_active_id("5"); self.estilo.connect("changed", self.on_estilo)
+        fila_ctl.pack_start(etiqueta("Ajuste de la imagen:"), False, False, 0); fila_ctl.pack_start(self.estilo, False, False, 0)
+        b = Gtk.Button(label="Elegir otra imagen..."); b.get_style_context().add_class("primario"); b.set_relief(Gtk.ReliefStyle.NONE); b.connect("clicked", self.elegir)
+        fila_ctl.pack_end(b, False, False, 0); self.pack_start(fila_ctl, False, False, 0)
+        self.flow = Gtk.FlowBox(); self.flow.set_selection_mode(Gtk.SelectionMode.NONE); self.flow.set_max_children_per_line(4); self.flow.set_min_children_per_line(2)
+        self.flow.set_homogeneous(True); self.flow.set_column_spacing(10); self.flow.set_row_spacing(10); self.flow.set_valign(Gtk.Align.START)
+        sw = Gtk.ScrolledWindow(); sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC); sw.set_vexpand(True); sw.add(self.flow)
+        self.pack_start(sw, True, True, 0)
+        self.actual = fondo_actual(); self.cargar()
+
+    def cargar(self):
+        for c in self.flow.get_children(): self.flow.remove(c)
+        self.botones = {}; self.pendientes = listar_fondos()
+        if not self.pendientes: self.flow.add(etiqueta("No encontré imágenes. Usa 'Elegir otra imagen...'.", "sub"))
+        self.flow.show_all(); GLib.idle_add(self.siguiente)
+
+    def siguiente(self):
+        if not self.pendientes: return False
+        f = self.pendientes.pop(0)
+        try: pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(f, 200, 112, True)
+        except Exception: return True
+        b = Gtk.Button(); b.set_relief(Gtk.ReliefStyle.NONE); b.get_style_context().add_class("fondo")
+        bx = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4); bx.pack_start(Gtk.Image.new_from_pixbuf(pb), False, False, 0)
+        nombre = os.path.splitext(os.path.basename(f))[0].replace("umbra-", "").replace("-", " ").capitalize()
+        l = Gtk.Label(label=nombre); l.set_ellipsize(3); l.set_max_width_chars(22); bx.pack_start(l, False, False, 0); b.add(bx)
+        b.connect("clicked", lambda *_: self.aplicar(f)); self.botones[f] = b
+        if f == self.actual: b.get_style_context().add_class("on")
+        self.flow.add(b); b.show_all(); return True
+
+    def marcar(self, f):
+        self.actual = f
+        for k, b in self.botones.items():
+            c = b.get_style_context(); (c.add_class if k == f else c.remove_class)("on")
+
+    def aplicar(self, f):
+        self.marcar(f); estilo = int(self.estilo.get_active_id() or 5)
+        threading.Thread(target=poner_fondo, args=(f, estilo), daemon=True).start()
+
+    def on_estilo(self, *_):
+        if self.actual: self.aplicar(self.actual)
+
+    def elegir(self, *_):
+        d = Gtk.FileChooserDialog(title="Elegir imagen de fondo", parent=self.v, action=Gtk.FileChooserAction.OPEN)
+        d.add_buttons("Cancelar", Gtk.ResponseType.CANCEL, "Usar esta imagen", Gtk.ResponseType.OK)
+        flt = Gtk.FileFilter(); flt.set_name("Imágenes")
+        for e in ("png", "jpg", "jpeg", "webp"): flt.add_pattern("*." + e); flt.add_pattern("*." + e.upper())
+        d.add_filter(flt)
+        for sub in ("Pictures", "Imágenes"):
+            p = os.path.join(HOME, sub)
+            if os.path.isdir(p): d.set_current_folder(p); break
+        if d.run() == Gtk.ResponseType.OK:
+            src = d.get_filename(); dest_dir = os.path.join(HOME, ".local/share/umbra/fondos"); os.makedirs(dest_dir, exist_ok=True)
+            dest = os.path.join(dest_dir, os.path.basename(src))
+            try:
+                if os.path.abspath(src) != os.path.abspath(dest): shutil.copy2(src, dest)
+            except Exception: dest = src
+            self.actual = dest; self.aplicar(dest); self.cargar()
+        d.destroy()
+
+# ---------------------------------------------------------------- pantalla ----
+class PaginaPantalla(Gtk.Box):
+    def __init__(self, ventana):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=14, margin=24)
+        self.v = ventana
+        self.pack_start(etiqueta("Pantalla y brillo", "titulo"), False, False, 0)
+        self.salidas = [s for s in parse_xrandr(run(["xrandr", "--query"], 6)) if s["conectada"]]
+        self.bri = brillo_actual(self.salidas)
+        if self.bri:
+            sl = deslizador(5 if self.bri["tipo"] == "hw" else 30, 100, 1, self.bri["pct"], lambda v: poner_brillo(self.bri, int(v)), ancho=280, retardo=80)
+            sub = "Brillo de la pantalla del portátil" if self.bri["tipo"] == "hw" else "Brillo por software (tu monitor no tiene control propio)"
+            self.pack_start(tarjeta(fila("Brillo", sub, sl)), False, False, 0)
+        else:
+            self.pack_start(tarjeta(etiqueta("No se pudo detectar un control de brillo en este equipo.", "sub")), False, False, 0)
+        if tiene("umbra-luz-nocturna"):
+            def luz(clave, valor):
+                escribir(clave, valor); lanzar(["umbra-luz-nocturna", "aplicar"])
+            niv = leer("luz-nivel", "2"); niv = niv if niv in ("1", "2", "3") else "2"
+            self.pack_start(tarjeta(etiqueta("LUZ NOCTURNA", "sec"),
+                fila("Luz nocturna", "Pone los colores más cálidos para cuidar tus ojos de noche.",
+                     interruptor(leer("luz-nocturna", "0") == "1", lambda st: luz("luz-nocturna", 1 if st else 0))),
+                fila("Intensidad", None, segmentado([("1", "Suave"), ("2", "Media"), ("3", "Fuerte")], niv, lambda k: luz("luz-nivel", k))),
+                fila("Automática", "Se enciende sola de 7 PM a 6 AM. Apágala para tenerla siempre puesta.",
+                     interruptor(leer("luz-auto", "1") != "0", lambda st: luz("luz-auto", 1 if st else 0)))), False, False, 0)
+        if tiene("umbra-pantallas"):
+            self.pack_start(tarjeta(fila("Duplicar solo al conectar un proyector o TV", "Las dos pantallas muestran lo mismo y los clics caen justo donde ves los botones.",
+                interruptor(leer("pantallas-auto", "1") != "0", lambda st: escribir("pantallas-auto", 1 if st else 0)))), False, False, 0)
+        for s in self.salidas: self.pack_start(self.tarjeta_salida(s), False, False, 0)
+        if len(self.salidas) >= 2:
+            def modo(k): self.modo_multiple(k)
+            self.pack_start(tarjeta(fila("Varias pantallas", "Cómo usar el monitor externo.", segmentado([("duplicar", "Duplicar"), ("extender", "Extender"), ("solo", "Solo principal")], "", modo))), False, False, 0)
+
+    def tarjeta_salida(self, s):
+        combo = Gtk.ComboBoxText()
+        modos = sorted(s["modos"], key=lambda m: (m[0] * m[1], m[0]), reverse=True)
+        for w, h in modos: combo.append("%dx%d" % (w, h), "%d x %d" % (w, h))
+        if s["actual"]: combo.set_active_id("%dx%d" % s["actual"])
+        elif modos: combo.set_active(0)
+        rot = Gtk.ComboBoxText()
+        for k, t in (("normal", "Normal"), ("left", "Izquierda"), ("right", "Derecha"), ("inverted", "Invertida")): rot.append(k, t)
+        rot.set_active_id(s["rot"])
+        hz = Gtk.ComboBoxText()
+        def llenar_hz(*_):
+            hz.remove_all(); wh = tuple(int(x) for x in (combo.get_active_id() or "0x0").split("x")); ops = lista_hz(s, wh)
+            for v, t in ops: hz.append(v, t)
+            misma = wh == s["actual"] and s["hz_actual"]; cerca = [v for v, _t in ops if s["hz_actual"] and round(float(v)) == round(float(s["hz_actual"]))]
+            if misma: hz.set_active_id(s["hz_actual"])
+            elif cerca: hz.set_active_id(cerca[0])
+            elif ops: hz.set_active(0)
+            hz.set_sensitive(len(ops) > 1)
+        combo.connect("changed", llenar_hz); llenar_hz()
+        b = Gtk.Button(label="Aplicar"); b.get_style_context().add_class("primario"); b.set_relief(Gtk.ReliefStyle.NONE)
+        def poner(*_):
+            if not self.aplicar(s, combo.get_active_id(), rot.get_active_id(), hz.get_active_id()):      # volvio atras: los botones tambien
+                if s["actual"]: combo.set_active_id("%dx%d" % s["actual"])
+                rot.set_active_id(s["rot"]); llenar_hz()
+        b.connect("clicked", poner)
+        caja = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin=0)
+        caja.pack_start(etiqueta("PANTALLA  " + s["nombre"], "sec"), False, False, 0)
+        caja.pack_start(fila("Resolución", "Más alta = más espacio, letras más pequeñas.", combo), False, False, 0)
+        caja.pack_start(fila("Frecuencia", "Más Hz = movimiento más fluido. Salen solo los que tu pantalla acepta.", hz), False, False, 0)
+        caja.pack_start(fila("Orientación", None, rot), False, False, 0)
+        pie = Gtk.Box(); pie.pack_end(b, False, False, 0); caja.pack_start(pie, False, False, 0)
+        return tarjeta(caja)
+
+    def pareja_espejo(self, s):
+        """la otra pantalla, si las dos estan duplicadas (misma posicion); si no, None"""
+        con = [x for x in parse_xrandr(run(["xrandr", "--query"], 6)) if x["conectada"] and x["geom"]]
+        yo = next((x for x in con if x["nombre"] == s["nombre"]), None); otra = next((x for x in con if x["nombre"] != s["nombre"]), None)
+        if len(con) != 2 or yo is None or otra is None: return None
+        return otra if yo["geom"][2:] == otra["geom"][2:] else None
+
+    def orden_resolucion(self, s, modo, rot, otra, hz=None):
+        """En Duplicar la resolucion va a las DOS pantallas a la vez; si no, los clics caen en otro lugar."""
+        cmd = ["xrandr", "--output", s["nombre"], "--mode", modo] + (["--rate", hz] if hz else []) + ["--rotate", rot]
+        if otra is None: return cmd
+        cmd += ["--pos", "0x0", "--scale", "1x1"]
+        if tuple(int(x) for x in modo.split("x")) in otra["modos"]:
+            return cmd + ["--output", otra["nombre"], "--mode", modo, "--rotate", rot, "--same-as", s["nombre"], "--scale", "1x1"]
+        w, h = modo.split("x"); vis = "%sx%s" % ((h, w) if rot in ("left", "right") else (w, h))      # la otra no tiene esa resolucion: muestra lo mismo escalado
+        propio = "%dx%d" % (otra["actual"] or otra["modos"][0])
+        return cmd + ["--output", otra["nombre"], "--mode", propio, "--rotate", "normal", "--same-as", s["nombre"], "--scale-from", vis]
+
+    def aplicar(self, s, modo, rot, hz=None):
+        if not modo: return True
+        previo = "%dx%d" % s["actual"] if s["actual"] else None; otra = self.pareja_espejo(s)
+        previo_hz, previo_rot = s["hz_actual"], s["rot"]
+        run(self.orden_resolucion(s, modo, rot, otra, hz), 10)
+        # Seguridad: si no confirmas en 12 segundos, vuelve a como estaba (nunca te quedas sin pantalla)
+        d = Gtk.MessageDialog(parent=self.v, flags=0, message_type=Gtk.MessageType.QUESTION, buttons=Gtk.ButtonsType.NONE, text="¿Mantener esta configuración?")
+        d.add_button("Volver atrás", Gtk.ResponseType.CANCEL); d.add_button("Mantener", Gtk.ResponseType.OK)
+        d.set_default_response(Gtk.ResponseType.CANCEL); cuenta = {"n": 12}
+        d.format_secondary_text("Si no respondes, en %d segundos vuelve a la anterior." % cuenta["n"])
+        def tic():
+            cuenta["n"] -= 1
+            if cuenta["n"] <= 0: d.response(Gtk.ResponseType.CANCEL); return False
+            d.format_secondary_text("Si no respondes, en %d segundos vuelve a la anterior." % cuenta["n"]); return True
+        tid = GLib.timeout_add_seconds(1, tic); r = d.run(); GLib.source_remove(tid) if cuenta["n"] > 0 else None; d.destroy()
+        if r != Gtk.ResponseType.OK:
+            if previo: run(self.orden_resolucion(s, previo, previo_rot, otra, previo_hz), 10)
+            else: run(["xrandr", "--output", s["nombre"], "--auto", "--rotate", "normal"], 10)
+        else:
+            s["actual"] = tuple(int(x) for x in modo.split("x")); s["hz_actual"] = hz; s["rot"] = rot
+            if otra is None: guardar_pantalla(s, modo, hz, rot)
+        return r == Gtk.ResponseType.OK
+
+    def modo_multiple(self, k):
+        con = self.salidas
+        prin = next((s for s in con if s["primaria"]), None) or next((s for s in con if re.match(r"(eDP|LVDS|DSI)", s["nombre"])), None) or con[0]
+        sec = next(s for s in con if s is not prin); P, S = prin["nombre"], sec["nombre"]
+        if k == "extender": cmd = ["xrandr", "--output", P, "--auto", "--output", S, "--auto", "--right-of", P]
+        elif k == "solo": cmd = ["xrandr", "--output", S, "--off", "--output", P, "--auto"]
+        elif tiene("umbra-pantallas"): cmd = ["umbra-pantallas", "duplicar"]     # misma imagen exacta en las dos (sin desfase)
+        else:
+            comunes = [m for m in prin["modos"] if m in sec["modos"]]
+            if comunes:
+                w, h = max(comunes, key=lambda m: m[0] * m[1]); mo = "%dx%d" % (w, h)
+                cmd = ["xrandr", "--output", P, "--mode", mo, "--pos", "0x0", "--output", S, "--mode", mo, "--pos", "0x0"]
+            else: cmd = ["xrandr", "--output", P, "--auto", "--output", S, "--auto", "--same-as", P]
+        threading.Thread(target=run, args=(cmd, 10), daemon=True).start()
+
+# ---------------------------------------------------------------- raton y touchpad ----
+RATONF = os.path.join(CONF, "raton.conf")
+def leer_raton():
+    d = dict(mouse_speed="0", mouse_left="0", mouse_natural="0", pad_speed="0", pad_tap="1", pad_natural="1")
+    try:
+        for l in open(RATONF):
+            if "=" in l: k, v = l.strip().split("=", 1); d[k] = v
+    except Exception: pass
+    return d
+
+def guardar_raton(d):
+    try: open(RATONF, "w").write("".join("%s=%s\n" % (k, v) for k, v in d.items()))
+    except Exception: pass
+    if tiene("umbra-raton"): lanzar(["umbra-raton"])
+
+def hay_dispositivos(tipo):
+    if not tiene("xinput"): return False
+    for l in run(["xinput", "list"]).splitlines():
+        if "slave  pointer" not in l or "XTEST" in l: continue
+        m = re.search(r"id=(\d+)", l)
+        if not m: continue
+        props = run(["xinput", "list-props", m.group(1)])
+        if "libinput Accel Speed" not in props: continue
+        es_pad = "libinput Tapping Enabled (" in props
+        if (tipo == "pad") == es_pad: return True
+    return False
+
+class PaginaRaton(Gtk.Box):
+    def __init__(self, ventana):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=14, margin=24)
+        self.pack_start(etiqueta("Ratón y touchpad", "titulo"), False, False, 0)
+        self.d = leer_raton()
+        def set_(k): return lambda v: (self.d.__setitem__(k, ("%.2f" % v) if isinstance(v, float) else ("1" if v is True else "0" if v is False else str(v))), guardar_raton(self.d))
+        if not tiene("xinput"):
+            self.pack_start(tarjeta(etiqueta("Falta el paquete 'xinput' para configurar el ratón.", "sub")), False, False, 0)
+        else:
+            if hay_dispositivos("mouse"):
+                self.pack_start(tarjeta(
+                    etiqueta("RATON", "sec"),
+                    fila("Velocidad del puntero", "Izquierda = lento, derecha = rápido.", deslizador(-1, 1, 0.05, float(self.d["mouse_speed"]), set_("mouse_speed"))),
+                    fila("Botones invertidos (zurdo)", "El botón izquierdo pasa a ser el derecho.", interruptor(self.d["mouse_left"] == "1", set_("mouse_left"))),
+                    fila("Desplazamiento natural", "La rueda mueve el contenido, como en un teléfono.", interruptor(self.d["mouse_natural"] == "1", set_("mouse_natural")))), False, False, 0)
+            if hay_dispositivos("pad"):
+                self.pack_start(tarjeta(
+                    etiqueta("TOUCHPAD", "sec"),
+                    fila("Velocidad del puntero", None, deslizador(-1, 1, 0.05, float(self.d["pad_speed"]), set_("pad_speed"))),
+                    fila("Tocar para hacer clic", "Un toque suave en el touchpad equivale a un clic.", interruptor(self.d["pad_tap"] == "1", set_("pad_tap"))),
+                    fila("Desplazamiento natural", "Dos dedos hacia arriba mueven el contenido hacia arriba.", interruptor(self.d["pad_natural"] == "1", set_("pad_natural")))), False, False, 0)
+            if not hay_dispositivos("mouse") and not hay_dispositivos("pad"):
+                self.pack_start(tarjeta(etiqueta("No detecté un ratón o touchpad configurable aquí (en una máquina virtual es normal).", "sub")), False, False, 0)
+        # doble clic y tamano del cursor: son ajustes de escritorio, siempre disponibles
+        dc = int(xq("xsettings", "/Net/DoubleClickTime") or 400)
+        cur = int(xq("xsettings", "/Gtk/CursorThemeSize") or 24)
+        self.pack_start(tarjeta(
+            etiqueta("GENERAL", "sec"),
+            fila("Velocidad del doble clic", "Izquierda = hay que ser muy rápido, derecha = más tiempo entre un clic y otro.", deslizador(200, 1000, 50, min(1000, max(200, dc)), lambda v: xq("xsettings", "/Net/DoubleClickTime", int(v), "int"))),
+            fila("Tamaño del cursor", None, segmentado([("24", "Normal"), ("32", "Grande"), ("48", "Muy grande"), ("64", "Enorme")], str(cur) if str(cur) in ("24", "32", "48", "64") else "24", lambda k: xq("xsettings", "/Gtk/CursorThemeSize", int(k), "int")))), False, False, 0)
+
+# ---------------------------------------------------------------- apariencia ----
+def tema_ventanas(): return xq("xfwm4", "/general/theme")
+def hay_tema_redondo():
+    return any(os.path.isdir(os.path.join(b, "UMBRA-Redondo")) for b in ("/usr/share/themes", os.path.join(HOME, ".local/share/themes")))
+
+def estilo_notif_activo():
+    try: return "notificaciones.css" in open(os.path.join(HOME, ".config/gtk-3.0/gtk.css")).read()
+    except Exception: return False
+
+def estilo_thunar_activo():
+    try: return "thunar-umbra.css" in open(os.path.join(HOME, ".config/gtk-3.0/gtk.css")).read()
+    except Exception: return False
+
+FUM = "/usr/share/umbra/fondos/"
+TEMAS = [("cristal", "Cristal", "/usr/share/backgrounds/umbra/fondo.png", ""), ("neon", "Neón", FUM + "umbra-neon.jpg", "#E935C1"), ("aurora", "Aurora", FUM + "umbra-aurora-boreal.jpg", "#17C98B"),
+         ("luna-roja", "Luna roja", FUM + "umbra-luna-roja.jpg", "#FF3B4E"), ("minimal", "Minimal", FUM + "umbra-minimal.jpg", "#9AA3B2")]
+COLORES_UMBRA = [("", "Azul UMBRA"), ("#8B5CF6", "Morado"), ("#E935C1", "Rosa neón"), ("#FF3B4E", "Rojo"), ("#FF8A1F", "Naranja"), ("#E8B923", "Dorado"), ("#17C98B", "Verde"), ("#12B5C9", "Turquesa"), ("#9AA3B2", "Gris")]
+
+class PaginaApariencia(Gtk.Box):
+    def __init__(self, ventana):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=14, margin=24)
+        self.pack_start(etiqueta("Apariencia", "titulo"), False, False, 0)
+        if tiene("umbra-acento"): self._temas()
+        for f in (self._reloj, self._foto, self._compartir):
+            try: f()
+            except Exception as e: print("umbra-ajustes: apariencia", e, file=sys.stderr)
+        if tiene("umbra-efectos"):
+            ef = leer("efectos", "auto")
+            self.pack_start(tarjeta(etiqueta("EFECTOS VISUALES", "sec"), fila("Nivel de efectos", "Auto decide según tu equipo. Apagado rinde más en PCs lentas.",
+                segmentado([("auto", "Auto"), ("ligero", "Ligero"), ("alto", "Alto"), ("apagado", "Apagado")], ef if ef in ("auto", "ligero", "alto", "apagado") else "auto", lambda k: lanzar(["umbra-efectos", k])))), False, False, 0)
+        if getattr(ventana, "comp", False):
+            self.pack_start(tarjeta(etiqueta("TRANSPARENCIA", "sec"), fila("Esta ventana", "Más a la izquierda = más transparente (se ve el fondo).",
+                deslizador(55, 100, 1, opacidad_guardada(), ventana.aplicar_opacidad, retardo=40))), False, False, 0)
+        # tamano de la interfaz (DPI)
+        dpi = int(xq("xsettings", "/Xft/DPI") or 96)
+        opciones = [("96", "100%"), ("108", "110%"), ("120", "125%"), ("144", "150%")]
+        actual = min(opciones, key=lambda o: abs(int(o[0]) - dpi))[0]
+        self.pack_start(tarjeta(etiqueta("TAMAÑO", "sec"), fila("Tamaño de letras e interfaz", "Sube el valor si ves todo muy pequeño.",
+            segmentado(opciones, actual, lambda k: xq("xsettings", "/Xft/DPI", int(k), "int")))), False, False, 0)
+        filas = [etiqueta("VENTANAS", "sec")]
+        if hay_tema_redondo():
+            redondo = tema_ventanas() == "UMBRA-Redondo"
+            filas.append(fila("Esquinas redondeadas", "Ventanas con las esquinas suaves.", interruptor(redondo, lambda st: xq("xfwm4", "/general/theme", "UMBRA-Redondo" if st else "Default", "string"))))
+        if tiene("umbra-vidrio"):
+            pct = leer("vidrio", "88"); pct = int(pct) if pct.isdigit() else 88
+            filas.append(fila("Archivos translúcido", "Se ve el fondo de pantalla a través de la ventana de Archivos.", interruptor(pct != 0, self.vidrio_onoff)))
+            filas.append(fila("Cuánta transparencia", "Más a la izquierda = más transparente.", deslizador(50, 100, 1, pct if pct else 88, self.vidrio_pct)))
+        if tiene("umbra-thunar-estilo"):
+            filas.append(fila("Archivos con colores UMBRA", "Barra lateral y lista en azul noche y eléctrico. Se ve al abrir Archivos de nuevo.", interruptor(estilo_thunar_activo(), lambda st: lanzar(["umbra-thunar-estilo", "aplicar" if st else "quitar"]))))
+        self.pack_start(tarjeta(*filas), False, False, 0)
+        if tiene("umbra-notificaciones"):
+            self.pack_start(tarjeta(etiqueta("NOTIFICACIONES", "sec"),
+                fila("Estilo UMBRA", "Avisos con tarjetas azules redondeadas.", interruptor(estilo_notif_activo(), lambda st: lanzar(["umbra-notificaciones", "aplicar" if st else "quitar"]))),
+                fila("Ver cómo quedan", None, self.boton("Probar avisos", lambda: lanzar(["umbra-notificaciones", "probar"])))), False, False, 0)
+        self._tarjeta_colores()
+        self._tarjeta_rendimiento()
+
+    def boton(self, texto, cb):
+        b = Gtk.Button(label=texto); b.get_style_context().add_class("seg"); b.set_relief(Gtk.ReliefStyle.NONE); b.connect("clicked", lambda *_: cb()); return b
+
+    def _tarjeta_colores(self):
+        """COLORES Y BLOQUEO: interruptores de 'colores segun el fondo' y 'bloqueo cristal' + intensidad del desenfoque."""
+        filas = [etiqueta("BLOQUEO", "sec")]
+        if tiene("umbra-lock-fondo"):
+            filas.append(fila("Bloqueo de cristal", "La pantalla de bloqueo muestra tu escritorio borroso por detrás.",
+                interruptor(leer("bloqueo-cristal", "1") != "0", lambda st: escribir("bloqueo-cristal", 1 if st else 0))))
+            niv = leer("bloqueo-intensidad", "2")
+            filas.append(fila("Cuánto desenfoque", "Se nota la próxima vez que bloquees.",
+                segmentado([("1", "Suave"), ("2", "Medio"), ("3", "Fuerte")], niv if niv in ("1", "2", "3") else "2", lambda k: escribir("bloqueo-intensidad", k))))
+            if tiene("umbra-lock"):
+                filas.append(fila("Ver cómo queda", "Bloquea la pantalla ahora (te pedirá tu contraseña).", self.boton("Probar bloqueo", lambda: lanzar(["umbra-lock"]))))
+        if len(filas) > 1: self.pack_start(tarjeta(*filas), False, False, 0)
+
+    def _tarjeta_rendimiento(self):
+        """RENDIMIENTO: modo ahorro de memoria y widget de CPU/RAM en el escritorio."""
+        filas = [etiqueta("RENDIMIENTO", "sec")]
+        if tiene("umbra-precarga"):
+            filas.append(fila("Modo ahorro de memoria", "El menú y el Centro de control no se quedan cargados: ahorra unos 100 MB, pero tardan un poco más en abrir.",
+                interruptor(leer("ahorro", "0") == "1", self.ahorro_onoff)))
+        if tiene("umbra-widget"):
+            filas.append(fila("Widget de rendimiento", "Muestra CPU, RAM y disco en una esquina del escritorio.",
+                interruptor(leer("widget", "0") == "1", self.widget_onoff)))
+        if len(filas) > 1: self.pack_start(tarjeta(*filas), False, False, 0)
+
+    def ahorro_onoff(self, on):
+        escribir("ahorro", 1 if on else 0)
+        if not on: lanzar(["umbra-precarga", "menu"]); lanzar(["umbra-precarga", "control"])
+
+    def widget_onoff(self, on):
+        escribir("widget", 1 if on else 0)
+        lanzar(["umbra-widget"] if on else ["pkill", "-f", "/usr/local/bin/umbra-widget"])
+
+    # -------- temas y color --------
+    def _reloj(self):
+        """RELOJ: cuatro estilos con la hora de verdad"""
+        import reloj
+        cajas = {}; fl = Gtk.Box(spacing=10, homogeneous=True); act = [reloj.estilo()]
+        def pinta(w, cr, k):
+            a, h = w.get_allocated_width(), w.get_allocated_height(); t = time.localtime(); al = {"normal": 34, "delgado": 42, "palabras": 40, "cristal": 42}[k]
+            q = max(reloj.medir(cr, k, al, t), 1); al = al * min(1.0, (a - 14) / q); an = reloj.medir(cr, k, al, t); reloj.pintar(cr, k, (a - an) / 2, (h - al) / 2, al, t, color3((.18, .42, 1)), color3((.49, .83, .99))); return False
+        def elegir(k):
+            escribir("reloj-estilo", k); marcar()
+        def marcar():
+            act[0] = reloj.estilo()
+            for n, b in cajas.items(): (b.get_style_context().add_class if n == act[0] else b.get_style_context().remove_class)("on")
+        self.marcar_reloj = marcar
+        for k, nombre in reloj.ESTILOS:
+            b = Gtk.Button(); b.get_style_context().add_class("fondo"); b.set_relief(Gtk.ReliefStyle.NONE); v = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4); d = Gtk.DrawingArea(); d.set_size_request(120, 54); d.connect("draw", pinta, k); v.pack_start(d, True, True, 0); v.pack_start(etiqueta(nombre, "sub", xalign=.5), False, False, 0); b.add(v); b.connect("clicked", lambda _b, k=k: elegir(k)); cajas[k] = b; fl.pack_start(b, True, True, 0)
+            if k == act[0]: b.get_style_context().add_class("on")
+        self.pack_start(tarjeta(etiqueta("TU RELOJ", "sec"), etiqueta("Cambia la pastilla de arriba al momento, y el bloqueo la próxima vez.", "sub"), fl), False, False, 0)
+        GLib.timeout_add_seconds(2, lambda: (time.localtime().tm_sec < 3 and fl.queue_draw(), fl.get_parent() is not None)[1])
+
+    def _compartir(self):
+        """COMPARTE TU TEMA: un codigo corto con fondo, color, reloj y dock"""
+        import tema
+        cod = etiqueta("UMBRA-····-····-····", "s-cod"); cod.set_selectable(True); msg = etiqueta("Pásalo por Discord o TikTok. Quien lo pegue aquí queda con tu mismo estilo.", "sub", wrap=True); antes = {}
+        def refrescar(*_):
+            def listo(f):
+                try: cod.set_text(tema.a_codigo(tema.actual(f)))
+                except Exception as e: print("umbra-ajustes: tema", e, file=sys.stderr)
+                return False
+            threading.Thread(target=lambda: GLib.idle_add(listo, fondo_actual()), daemon=True).start(); return self.get_parent() is not None
+        def copiar(*_): Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(cod.get_text(), -1); msg.set_text("Copiado. Ahora pégalo donde quieras." + (" Tu fondo es una foto tuya, así que viaja el color pero no la foto." if fondo_actual() not in tema.FONDOS else ""))
+        def usar(t, texto):
+            def tarea():
+                try: ok = tema.aplicar(t, lambda f: poner_fondo(f, 5), lambda: lanzar(["umbra-acento"])); m = texto if ok else "Listo, pero ese fondo ya no viene en tu versión. Puse lo demás."
+                except Exception as e: print("umbra-ajustes: tema", e, file=sys.stderr); m = "No se pudo poner ese tema."
+                GLib.idle_add(lambda: (msg.set_text(m), self.marcar_color(), self.marcar_reloj(), refrescar(), False)[4])
+            threading.Thread(target=tarea, daemon=True).start()
+        def pegar(*_):
+            try: t = tema.de_codigo(ent.get_text())
+            except ValueError as e: msg.set_text(str(e)); return
+            f = fondo_actual(); antes["t"] = tema.actual(f); antes["f"] = f; usar(t, "¡Listo! Si no te gusta, toca Deshacer."); ent.set_text(""); des.set_sensitive(True)
+        def deshacer(*_):
+            t = dict(antes["t"]); t["fondo"] = antes["f"]; usar(t, "Volviste a como estabas."); des.set_sensitive(False)
+        def bot(t, cb, cl="seg"): b = Gtk.Button(label=t); b.get_style_context().add_class(cl); b.set_relief(Gtk.ReliefStyle.NONE); b.set_valign(Gtk.Align.CENTER); b.connect("clicked", cb); return b
+        a = Gtk.Box(spacing=8); a.pack_start(cod, True, True, 0); a.pack_end(bot("Copiar mi código", copiar, "primario"), False, False, 0)
+        ent = Gtk.Entry(); ent.set_placeholder_text("Pega aquí el código de otra persona"); ent.set_max_length(80); ent.connect("activate", pegar); des = bot("Deshacer", deshacer); des.set_sensitive(False); b = Gtk.Box(spacing=8); b.pack_start(ent, True, True, 0); b.pack_end(des, False, False, 0); b.pack_end(bot("Usar", pegar), False, False, 0)
+        self.pack_start(tarjeta(etiqueta("COMPARTE TU TEMA", "sec"), a, b, msg), False, False, 0); refrescar(); GLib.timeout_add_seconds(4, refrescar); self.connect("map", lambda *_: refrescar() and None)
+
+    def _foto(self):
+        """TU FOTO: la del centro de control, el bloqueo y el inicio de sesion"""
+        import cairo, math, foto
+        d = Gtk.DrawingArea(); d.set_size_request(64, 64); d.set_valign(Gtk.Align.CENTER); nom = GLib.get_real_name(); letra = ((nom if nom and nom != "Unknown" else GLib.get_user_name()) or "U")[:1]
+        def pinta(w, cr):
+            if foto.hay():
+                try: pb = foto.pixbuf(128); cr.save(); cr.scale(.5, .5); Gdk.cairo_set_source_pixbuf(cr, pb, 0, 0); cr.paint(); cr.restore()
+                except Exception: pass
+            else:
+                g = cairo.LinearGradient(0, 0, 64, 64); g.add_color_stop_rgb(0, *color3((.18, .42, 1))); g.add_color_stop_rgb(1, *color3((.49, .83, .99))); cr.arc(32, 32, 31, 0, 7); cr.set_source(g); cr.fill(); cr.set_source_rgb(1, 1, 1); cr.select_font_face("Inter", 0, 1); cr.set_font_size(28); e = cr.text_extents(letra.upper()); cr.move_to(32 - e.width / 2 - e.x_bearing, 32 + e.height / 2); cr.show_text(letra.upper())
+            cr.new_path(); cr.arc(32, 32, 31, 0, 7); cr.set_source_rgba(*color3((.18, .42, 1)), .9); cr.set_line_width(1.6); cr.stroke(); return False
+        d.connect("draw", pinta); msg = etiqueta("Sale en el centro de control, en el bloqueo y al iniciar sesión.", "sub", wrap=True)
+        q = Gtk.Button(label="Quitar"); q.get_style_context().add_class("seg"); q.set_relief(Gtk.ReliefStyle.NONE); b = Gtk.Button(label="Elegir foto..."); b.get_style_context().add_class("primario"); b.set_relief(Gtk.ReliefStyle.NONE)
+        def refrescar(t="Sale en el centro de control, en el bloqueo y al iniciar sesión."): msg.set_text(t); q.set_sensitive(foto.hay()); d.queue_draw()
+        def elegir(*_):
+            f = Gtk.FileChooserDialog(title="Elige tu foto", parent=self.get_toplevel(), action=Gtk.FileChooserAction.OPEN); f.add_buttons("Cancelar", Gtk.ResponseType.CANCEL, "Usar esta", Gtk.ResponseType.OK); fi = Gtk.FileFilter(); fi.set_name("Imágenes"); fi.add_pixbuf_formats(); f.add_filter(fi)
+            pic = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_PICTURES); pic and f.set_current_folder(pic); r = f.run(); ruta = f.get_filename(); f.destroy()
+            if r == Gtk.ResponseType.OK and ruta:
+                try: foto.poner(ruta); refrescar("¡Quedaste bien! Ya la puse.")
+                except Exception as e: print("umbra-ajustes: foto", e, file=sys.stderr); refrescar("No pude abrir esa imagen. Prueba con otra en JPG o PNG.")
+        q.connect("clicked", lambda *_: (foto.quitar(), refrescar())); b.connect("clicked", elegir); q.set_sensitive(foto.hay())
+        f = Gtk.Box(spacing=14); f.pack_start(d, False, False, 0); v = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, valign=Gtk.Align.CENTER); v.pack_start(etiqueta("Foto de perfil"), False, False, 0); v.pack_start(msg, False, False, 0); f.pack_start(v, True, True, 0); [x.set_valign(Gtk.Align.CENTER) for x in (q, b)]; f.pack_end(b, False, False, 0); f.pack_end(q, False, False, 0)
+        self.pack_start(tarjeta(etiqueta("TU FOTO", "sec"), f), False, False, 0)
+
+    def _temas(self):
+        """TEMAS (fondo + color de un clic) y TU COLOR"""
+        self.b_temas = {}; self.b_col = {}
+        fl = Gtk.FlowBox(); fl.set_selection_mode(Gtk.SelectionMode.NONE); fl.set_max_children_per_line(5); fl.set_min_children_per_line(2); fl.set_homogeneous(True); fl.set_column_spacing(4); fl.set_row_spacing(6)
+        for k, nombre, fondo, color in TEMAS:
+            if not os.path.isfile(fondo): continue
+            b = Gtk.Button(); b.set_relief(Gtk.ReliefStyle.NONE); b.get_style_context().add_class("fondo"); bx = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+            try: bx.pack_start(Gtk.Image.new_from_pixbuf(GdkPixbuf.Pixbuf.new_from_file_at_scale(fondo, 98, 55, False)), False, False, 0)
+            except Exception: pass
+            bx.pack_start(Gtk.Label(label=nombre), False, False, 0); b.add(bx); b.connect("clicked", lambda _b, a=(k, fondo, color): self.poner_tema(*a)); fl.add(b); self.b_temas[k] = b
+        self.pack_start(tarjeta(etiqueta("TEMAS", "sec"), etiqueta("Un clic cambia el fondo y los colores de todo UMBRA.", "sub"), fl), False, False, 0)
+        fila_c = Gtk.Box(spacing=10)
+        for hexa, nombre in COLORES_UMBRA:
+            b = Gtk.Button(); b.set_relief(Gtk.ReliefStyle.NONE); b.set_size_request(34, 34); b.set_valign(Gtk.Align.CENTER); b.set_tooltip_text(nombre)
+            p = Gtk.CssProvider(); p.load_from_data(("button { background-image: none; background-color: %s; border: 3px solid rgba(255,255,255,0.12); border-radius: 50%%; min-width: 28px; min-height: 28px; padding: 0; } button.on { border-color: #FFFFFF; }" % (hexa or "#2F6BFF")).encode())
+            b.get_style_context().add_provider(p, Gtk.STYLE_PROVIDER_PRIORITY_USER + 10); b.connect("clicked", lambda _b, h=hexa: self.poner_color(h)); fila_c.pack_start(b, False, False, 0); self.b_col[hexa] = b
+        self.b_auto = self.boton("Según el fondo", lambda: self.poner_color("auto")); self.b_otro = self.boton("Otro color...", self.elegir_color)
+        carp = [fila("Carpetas del color del tema", "Apagado = cada carpeta conserva su propio color.", interruptor(leer("carpetas-tema", "1") != "0", lambda st: (escribir("carpetas-tema", 1 if st else 0), lanzar(["umbra-carpetas"]))))] if tiene("umbra-carpetas") else []
+        fila_d = Gtk.Box(spacing=8); fila_d.pack_start(self.b_auto, False, False, 0); fila_d.pack_start(self.b_otro, False, False, 0)
+        self.pack_start(tarjeta(etiqueta("TU COLOR", "sec"), etiqueta("Normalmente sigue a tu fondo de pantalla. Si eliges uno aquí, se queda fijo.", "sub"), fila_c, fila_d, *carp), False, False, 0)
+        self.marcar_color(); self.connect("map", lambda *_: self.marcar_color())
+
+    def marcar_color(self):
+        auto = leer("acento-auto", "1") != "0"; c = leer("acento-color", ""); actual = fondo_actual()
+        def on(b, si): x = b.get_style_context(); (x.add_class if si else x.remove_class)("on")
+        for h, b in self.b_col.items(): on(b, not auto and h.lower() == c.lower())
+        on(self.b_auto, auto); on(self.b_otro, not auto and c.startswith("#") and c.lower() not in [h.lower() for h in self.b_col])
+        for k, _n, fondo, color in TEMAS:
+            if k in self.b_temas: on(self.b_temas[k], fondo == actual and not auto and color.lower() == c.lower())
+
+    def poner_color(self, c):
+        escribir("acento-tema", ""); escribir("acento-auto", 1 if c == "auto" else 0)
+        escribir("acento-color", c)
+        lanzar(["umbra-acento"]); self.marcar_color()          # cada app se vuelve a pintar sola en 1 o 2 segundos
+
+    def poner_tema(self, k, fondo, color):
+        escribir("acento-tema", ""); escribir("acento-auto", 0); escribir("acento-color", color); lanzar(["umbra-acento"])
+        def listo(): self.marcar_color(); return False
+        def tarea(): poner_fondo(fondo, 5); escribir("acento-tema", fondo); GLib.idle_add(listo)      # si luego cambia el fondo, el color vuelve a seguirlo
+        threading.Thread(target=tarea, daemon=True).start()
+
+    def elegir_color(self):
+        d = Gtk.ColorChooserDialog(title="Elige tu color", parent=self.get_toplevel()); d.set_use_alpha(False)
+        c = Gdk.RGBA(); v = leer("acento-color", ""); c.parse(v if v.startswith("#") else "#2F6BFF"); d.set_rgba(c)
+        if d.run() == Gtk.ResponseType.OK:
+            c = d.get_rgba(); self.poner_color("#%02X%02X%02X" % tuple(round(x * 255) for x in (c.red, c.green, c.blue)))
+        d.destroy()
+
+    def vidrio_onoff(self, on):
+        if on:
+            escribir("vidrio", 88); lanzar(["umbra-vidrio", "ahora"])
+        else:
+            escribir("vidrio", 0); lanzar(["umbra-vidrio", "quitar"])
+
+    def vidrio_pct(self, v):
+        if leer("vidrio", "88") == "0": return
+        escribir("vidrio", int(v)); lanzar(["umbra-vidrio", "quitar"]); GLib.timeout_add(300, lambda: (lanzar(["umbra-vidrio", "ahora"]), False)[1])
+
+# ---------------------------------------------------------------- barras y menu ----
+class PaginaBarras(Gtk.Box):
+    def __init__(self, ventana):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=14, margin=24)
+        self.pack_start(etiqueta("Barras y menú", "titulo"), False, False, 0)
+        filas = []
+        if tiene("umbra-pastillas"):
+            filas.append(fila("Pastilla de arriba", "Hora y música flotando arriba, al centro.", interruptor(leer("pastilla") == "1", lambda st: lanzar(["umbra-pastillas", "on" if st else "off"]))))
+        if tiene("umbra-dock-ctl"):
+            filas.append(fila("Dock de apps", "Barra flotante de apps con animaciones.", interruptor(leer("dock") == "1", lambda st: lanzar(["umbra-dock-ctl", "on" if st else "off"]))))
+        if tiene("umbra-barra"):
+            filas.append(fila("Botón del Centro de control fijo", "Queda junto a la hora y vuelve a su sitio al iniciar sesión. Apágalo si quieres moverlo tú.", interruptor(leer("barra-fija", "1") != "0", lambda st: lanzar(["umbra-barra", "fijarlo" if st else "liberar"]))))
+        if filas: self.pack_start(tarjeta(etiqueta("BARRAS", "sec"), *filas), False, False, 0)
+        if tiene("umbra-dock-ctl"):
+            self.pack_start(self.tarjeta_dock(), False, False, 0)
+            def restablecer(*_):
+                try: os.remove(os.path.join(CONF, "dock-orden"))
+                except Exception: pass
+                if leer("dock") == "1": lanzar(["sh", "-c", "pkill -f 'umbra-dock$'; sleep 1; exec setsid umbra-dock"])
+            rb = Gtk.Button(label="Restablecer"); rb.get_style_context().add_class("seg"); rb.set_relief(Gtk.ReliefStyle.NONE); rb.connect("clicked", restablecer)
+            self.pack_start(tarjeta(etiqueta("ORDEN DEL DOCK", "sec"), fila("Mueve los iconos a tu gusto", "Mantén pulsado un icono del dock y arrástralo a otro lugar. Aquí puedes volver al orden original.", rb)), False, False, 0)
+        if tiene("umbra-menu-modo"):
+            m = leer("menu-modo", "centro"); m = m if m in ("centro", "esquina", "derecha", "pantalla") else "centro"
+            self.pack_start(tarjeta(etiqueta("MENÚ DE APPS", "sec"), fila("Dónde aparece", "Cambia al instante, abre el menú para verlo.",
+                segmentado([("esquina", "Izquierda"), ("centro", "Centro"), ("derecha", "Derecha"), ("pantalla", "Completa")], m, lambda k: lanzar(["umbra-menu-modo", k])))), False, False, 0)
+        if tiene("umbra-juego"):
+            act = os.path.exists(os.path.join(CONF, "juego-activo"))
+            self.pack_start(tarjeta(etiqueta("RENDIMIENTO", "sec"), fila("Modo juego", "Apaga efectos, pastilla y dock mientras juegas. Al salir vuelve todo.",
+                interruptor(act, lambda st: lanzar(["umbra-juego", "on" if st else "off"])))), False, False, 0)
+        if self.get_children() and len(self.get_children()) == 1:
+            self.pack_start(tarjeta(etiqueta("Aquí no hay barras extra instaladas.", "sub")), False, False, 0)
+
+    def tarjeta_dock(self):
+        """TU DOCK: posicion, tamano, fondo y animacion. El dock ve el archivo y cambia solo"""
+        import json
+        arch = os.path.join(CONF, "dock-estilo.json"); d = dict(lado="abajo", tam=30, opaco=86, crecen=True)
+        def releer():
+            try: g = json.load(open(arch)); d.update({k: g[k] for k in d if k in g and type(g[k]) is type(d[k])})
+            except Exception: pass
+        releer()
+        def poner(k, v):
+            releer(); d[k] = v                    # por si lo cambio un tema compartido mientras esta pagina estaba abierta
+            try: json.dump(d, open(arch + ".tmp", "w")); os.replace(arch + ".tmp", arch)
+            except Exception as e: print("umbra-ajustes: dock", e, file=sys.stderr)
+        tam = str(min((24, 30, 38, 46), key=lambda x: abs(x - d["tam"])))
+        return tarjeta(etiqueta("TU DOCK", "sec"),
+            fila("Posición", "A un lado queda flotando y las ventanas le dejan su espacio.", segmentado([("izquierda", "Izquierda"), ("abajo", "Abajo"), ("derecha", "Derecha")], d["lado"], lambda k: poner("lado", k))),
+            fila("Tamaño", None, segmentado([("24", "Chico"), ("30", "Normal"), ("38", "Grande"), ("46", "Enorme")], tam, lambda k: poner("tam", int(k)))),
+            fila("Fondo", "Todo a la izquierda = sin fondo, solo los iconos.", deslizador(0, 100, 1, d["opaco"], lambda v: poner("opaco", int(v)), ancho=220, retardo=350)),
+            fila("Iconos que crecen", "Se agrandan al acercar el mouse.", interruptor(d["crecen"], lambda st: poner("crecen", bool(st)))))
+
+# ---------------------------------------------------------------- atajos de teclado ----
+ATAJOS = [("Super", "Abrir o cerrar el menú de apps"), ("Super + E", "Archivos"), ("Super + T", "Terminal"),
+          ("Super + I", "Ajustes de UMBRA"), ("Super + A", "Centro de control"), ("Super + L", "Bloquear la pantalla"),
+          ("Super + D", "Mostrar el escritorio"), ("Super + ← / →", "Acomodar la ventana a la mitad de la pantalla"),
+          ("Super + ↑", "Maximizar la ventana"), ("Impr Pant", "Captura de toda la pantalla"),
+          ("Shift + Impr Pant", "Captura de una zona"), ("Alt + Tab", "Cambiar de ventana")]
+
+class PaginaAtajos(Gtk.Box):
+    def __init__(self, ventana):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=14, margin=24)
+        self.pack_start(etiqueta("Atajos de teclado", "titulo"), False, False, 0)
+        self.pack_start(etiqueta("La tecla Super es la que tiene el logo, entre Ctrl y Alt.", "sub", wrap=True), False, False, 0)
+        g = Gtk.Grid(column_spacing=24, row_spacing=12)
+        for i, (k, d) in enumerate(ATAJOS):
+            t = Gtk.Label(xalign=0.0); t.set_markup("<b>%s</b>" % GLib.markup_escape_text(k))
+            g.attach(t, 0, i, 1, 1); g.attach(etiqueta(d), 1, i, 1, 1)
+        self.pack_start(tarjeta(etiqueta("ATAJOS DE UMBRA", "sec"), g), False, False, 0)
+        if tiene("umbra-atajos"):
+            b = Gtk.Button(label="Restablecer"); b.get_style_context().add_class("seg"); b.set_relief(Gtk.ReliefStyle.NONE)
+            b.connect("clicked", lambda *_: lanzar(["umbra-atajos", "aplicar", "--forzar"]))
+            self.pack_start(tarjeta(fila("¿Cambiaste algún atajo?", "Vuelve a poner los atajos de UMBRA.", b)), False, False, 0)
+
+# ---------------------------------------------------------------- acerca de ----
+def os_release():
+    d = {}
+    try:
+        for l in open("/etc/os-release"):
+            if "=" in l: k, v = l.strip().split("=", 1); d[k] = v.strip('"')
+    except Exception: pass
+    return d
+
+def version_umbra():
+    """la version sale del paquete umbra-sistema: sube sola con cada actualizacion"""
+    v = run(["dpkg-query", "-W", "-f=${Version}", "umbra-sistema"], 4).strip()
+    if re.match(r"^\d+(\.\d+)+$", v): return "Versión " + v
+    return os_release().get("VERSION", "") or "Versión 1.0"
+
+def info_sistema():
+    inf = []
+    inf.append(("Sistema", version_umbra().replace("Versión", "UMBRA OS")))
+    inf.append(("Base", "Debian " + (open("/etc/debian_version").read().strip() if os.path.exists("/etc/debian_version") else "")))
+    inf.append(("Núcleo (kernel)", run(["uname", "-r"]).strip()))
+    cpu = ""
+    try:
+        for l in open("/proc/cpuinfo"):
+            if l.startswith("model name"): cpu = l.split(":", 1)[1].strip(); break
+    except Exception: pass
+    inf.append(("Procesador", cpu or "?"))
+    try:
+        mem = {l.split(":")[0]: int(l.split()[1]) for l in open("/proc/meminfo")}
+        tot = mem["MemTotal"] / 1048576; usada = (mem["MemTotal"] - mem.get("MemAvailable", 0)) / 1048576
+        inf.append(("Memoria RAM", "%.1f GB (en uso: %.1f GB)" % (tot, usada)))
+    except Exception: pass
+    try:
+        st = os.statvfs("/"); inf.append(("Disco", "%.0f GB libres de %.0f GB" % (st.f_bavail * st.f_frsize / 1e9, st.f_blocks * st.f_frsize / 1e9)))
+    except Exception: pass
+    gpu = [l.split(": ", 1)[-1] for l in run(["lspci"]).splitlines() if re.search(r"VGA|3D|Display", l)]
+    if gpu: inf.append(("Grafica", gpu[0][:70]))
+    return inf
+
+def pixbuf_logo(tam):
+    try: return GdkPixbuf.Pixbuf.new_from_file_at_scale(LOGO, tam, tam, True)
+    except Exception: return None
+
+class PaginaAcerca(Gtk.Box):
+    def __init__(self, ventana):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=14, margin=24)
+        self.pack_start(etiqueta("Acerca de este equipo", "titulo"), False, False, 0)
+        cab = Gtk.Box(spacing=16); pb = pixbuf_logo(84)
+        if pb: cab.pack_start(Gtk.Image.new_from_pixbuf(pb), False, False, 0)
+        v = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, valign=Gtk.Align.CENTER)
+        t = etiqueta("UMBRA OS", "titulo"); v.pack_start(t, False, False, 0)
+        v.pack_start(etiqueta(version_umbra(), "sub"), False, False, 0)
+        v.pack_start(etiqueta("Rápido, bonito y hecho para jugar, incluso en PCs modestas.", "sub"), False, False, 0)
+        cab.pack_start(v, True, True, 0); self.pack_start(tarjeta(cab), False, False, 0)
+        grid = Gtk.Grid(column_spacing=18, row_spacing=8)
+        for i, (k, val) in enumerate(info_sistema()):
+            grid.attach(etiqueta(k, "sec"), 0, i, 1, 1); l = etiqueta(val); l.set_selectable(True); l.set_line_wrap(True); grid.attach(l, 1, i, 1, 1)
+        self.pack_start(tarjeta(grid), False, False, 0)
+        br = Gtk.Button(label="Reportar un error o enviar una idea"); br.get_style_context().add_class("primario"); br.set_relief(Gtk.ReliefStyle.NONE)
+        br.connect("clicked", lambda *_: ventana.ir("reportar")); fb = Gtk.Box(); fb.pack_start(br, False, False, 0); self.pack_start(fb, False, False, 0)
+        if tiene("umbra-regalo"):
+            bn = Gtk.Button(label="Ver lo nuevo de esta versión"); bn.set_relief(Gtk.ReliefStyle.NONE); bn.set_halign(Gtk.Align.START); bn.connect("clicked", lambda *_: lanzar(["umbra-regalo"])); self.pack_start(bn, False, False, 0)
+        fila_b = Gtk.Box(spacing=8)
+        for txt, cmd in (("Ajustes avanzados de Xfce", ["xfce4-settings-manager"]), ("Administrador de tareas", ["xfce4-taskmanager"])):
+            if tiene(cmd[0]):
+                b = Gtk.Button(label=txt); b.get_style_context().add_class("seg"); b.set_relief(Gtk.ReliefStyle.NONE); b.connect("clicked", lambda _b, c=cmd: lanzar(c)); fila_b.pack_start(b, False, False, 0)
+        self.pack_start(fila_b, False, False, 0)
+
+# ---------------------------------------------------------------- reportar ----
+WEBHOOK_RE = re.compile(r"^https://(?:discord|discordapp)\.com/api/webhooks/\d+/[\w-]+$")
+CARPETA_REPORTES = os.path.join(HOME, ".local/share/umbra/reportes")
+
+def leer_webhook():
+    for f in (os.path.join(CONF, "reportes.conf"), "/etc/umbra/reportes.conf"):
+        try:
+            for l in open(f):
+                m = re.match(r"^\s*WEBHOOK\s*=\s*(\S+)\s*$", l)
+                if m and WEBHOOK_RE.match(m.group(1)): return m.group(1)
+        except Exception: pass
+    return ""
+
+DISCORD_RE = re.compile(r"^https://(?:discord\.gg|discord\.com/invite)/[\w-]+$")
+def leer_discord():
+    for f in (os.path.join(CONF, "comunidad.conf"), "/etc/umbra/comunidad.conf"):
+        try:
+            for l in open(f):
+                m = re.match(r"^\s*DISCORD\s*=\s*(\S+)\s*$", l)
+                if m and DISCORD_RE.match(m.group(1)): return m.group(1)
+        except Exception: pass
+    return ""
+
+def opciones_umbra():
+    a = []
+    for k in ("efectos", "dock", "pastilla", "menu-modo"): a.append("%s=%s" % (k, leer(k, "-") or "-"))
+    a.append("juego=%s" % ("1" if os.path.exists(os.path.join(CONF, "juego-activo")) else "0"))
+    return " ".join(a)
+
+def info_texto():
+    return "\n".join("%s: %s" % (k, v) for k, v in info_sistema() if k != "Disco") + "\nOpciones UMBRA: " + opciones_umbra()
+
+def enviar_discord(webhook, tipo, titulo, desc, info, contacto, rid):
+    etiqueta_t = "ERROR" if tipo == "error" else "IDEA"
+    campos = []
+    if info: campos.append({"name": "Equipo", "value": "```" + info.replace("`", "'")[:900] + "```", "inline": False})
+    if contacto: campos.append({"name": "Contacto", "value": contacto[:200], "inline": True})
+    cuerpo = {"username": "UMBRA Reportes", "allowed_mentions": {"parse": []},
+              "embeds": [{"title": ("[%s] %s" % (etiqueta_t, titulo))[:250], "description": desc[:3500], "color": 0xE5484D if tipo == "error" else 0x2F6BFF,
+                          "fields": campos, "footer": {"text": "UMBRA OS • reporte " + rid}, "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}]}
+    req = urllib.request.Request(webhook, data=json.dumps(cuerpo).encode("utf-8"), headers={"Content-Type": "application/json", "User-Agent": "UMBRA-OS-Reportes/1.0"})
+    with urllib.request.urlopen(req, timeout=15) as r: return 200 <= r.status < 300
+
+class PaginaReportar(Gtk.Box):
+    def __init__(self, ventana):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin=24)
+        self.v = ventana; self.tipo = "error"; self.enviando = False
+        self.pack_start(etiqueta("Reportar y sugerir", "titulo"), False, False, 0)
+        self.pack_start(etiqueta("Tu opinión hace mejor a UMBRA OS. Cuéntanos qué falló o qué te gustaría ver.", "sub", wrap=True), False, False, 0)
+        self.pack_start(segmentado([("error", "Reportar un error"), ("idea", "Enviar una idea")], "error", self.on_tipo), False, False, 0)
+        dc = leer_discord()
+        if dc:                                    # sin enlace configurado no se muestra (nunca un boton muerto)
+            fila_dc = Gtk.Box(spacing=12)
+            bdc = Gtk.Button(label="Unirme al Discord de UMBRA"); bdc.get_style_context().add_class("seg"); bdc.set_relief(Gtk.ReliefStyle.NONE)
+            bdc.connect("clicked", lambda *_b, u=dc: lanzar(["xdg-open", u]))
+            fila_dc.pack_start(bdc, False, False, 0)
+            fila_dc.pack_start(etiqueta("También puedes preguntar, ver respuestas y compartir ideas con otros usuarios.", "sub", wrap=True), True, True, 0)
+            self.pack_start(fila_dc, False, False, 0)
+        self.t_tit = etiqueta("¿Qué pasó? (resumen corto)", "sec"); self.pack_start(self.t_tit, False, False, 0)
+        self.titulo = Gtk.Entry(); self.titulo.set_max_length(100); self.pack_start(self.titulo, False, False, 0)
+        self.t_des = etiqueta("Cuéntanos con detalle: qué hacías, qué esperabas y qué pasó en realidad", "sec"); self.pack_start(self.t_des, False, False, 0)
+        self.texto = Gtk.TextView(); self.texto.set_wrap_mode(Gtk.WrapMode.WORD_CHAR); self.texto.set_left_margin(8); self.texto.set_right_margin(8); self.texto.set_top_margin(8); self.texto.set_bottom_margin(8)
+        sw = Gtk.ScrolledWindow(); sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC); sw.set_size_request(-1, 150); sw.add(self.texto); sw.get_style_context().add_class("entrada")
+        self.pack_start(sw, False, False, 0)
+        self.pack_start(etiqueta("CONTACTO (OPCIONAL)", "sec"), False, False, 0)
+        self.contacto = Gtk.Entry(); self.contacto.set_max_length(100); self.contacto.set_placeholder_text("Tu correo o usuario de Discord, solo si quieres que te respondan"); self.pack_start(self.contacto, False, False, 0)
+        self.chk = Gtk.CheckButton(label="Incluir información de mi equipo (ayuda a encontrar el problema)"); self.chk.set_active(True); self.pack_start(self.chk, False, False, 0)
+        ex = Gtk.Expander(label="Ver exactamente qué datos se enviarán"); l = etiqueta(info_texto(), "sub", wrap=True); l.set_selectable(True); l.set_margin_start(20); ex.add(l); self.pack_start(ex, False, False, 0)
+        fila_b = Gtk.Box(spacing=10)
+        self.btn = Gtk.Button(label="Enviar"); self.btn.get_style_context().add_class("primario"); self.btn.set_relief(Gtk.ReliefStyle.NONE); self.btn.connect("clicked", self.enviar)
+        b2 = Gtk.Button(label="Abrir mis reportes guardados"); b2.get_style_context().add_class("seg"); b2.set_relief(Gtk.ReliefStyle.NONE)
+        b2.connect("clicked", lambda *_: (os.makedirs(CARPETA_REPORTES, exist_ok=True), lanzar(["xdg-open", CARPETA_REPORTES])))
+        fila_b.pack_start(self.btn, False, False, 0); fila_b.pack_start(b2, False, False, 0); self.pack_start(fila_b, False, False, 0)
+        self.estado = etiqueta("", "sub", wrap=True); self.pack_start(self.estado, False, False, 0)
+        self.on_tipo("error")
+
+    def on_tipo(self, k):
+        self.tipo = k
+        if k == "error":
+            self.t_tit.set_text("¿QUÉ PASÓ? (RESUMEN CORTO)"); self.t_des.set_text("CUÉNTANOS CON DETALLE: QUÉ HACÍAS, QUÉ ESPERABAS Y QUÉ PASÓ EN REALIDAD")
+            self.titulo.set_placeholder_text("Ej. El dock se congela al abrir la terminal")
+        else:
+            self.t_tit.set_text("TU IDEA EN POCAS PALABRAS"); self.t_des.set_text("EXPLÍCANOS CÓMO TE GUSTARÍA QUE FUNCIONARA Y PARA QUÉ TE SERVIRÍA")
+            self.titulo.set_placeholder_text("Ej. Poder cambiar el color de acento")
+
+    def mensaje(self, txt): self.estado.set_text(txt); return False
+
+    def enviar(self, *_):
+        if self.enviando: return
+        titulo = self.titulo.get_text().strip(); b = self.texto.get_buffer(); desc = b.get_text(b.get_start_iter(), b.get_end_iter(), False).strip()
+        if len(titulo) < 4 or len(desc) < 10: self.mensaje("Escribe un título y cuéntanos un poco más (al menos una frase)."); return
+        try: ultimo = float(open(os.path.expanduser("~/.cache/umbra/ultimo-reporte")).read())
+        except Exception: ultimo = 0
+        if time.time() - ultimo < 60: self.mensaje("Acabas de enviar uno. Espera un minuto antes de mandar otro, gracias."); return
+        info = info_texto() if self.chk.get_active() else ""; contacto = self.contacto.get_text().strip(); rid = secrets.token_hex(3); tipo = self.tipo
+        archivo = self.guardar(tipo, titulo, desc, info, contacto, rid)
+        web = leer_webhook()
+        if not web: self.mensaje("Lo guardé en tu equipo (%s). El envío automático aún no está configurado en esta copia de UMBRA." % archivo); return
+        self.enviando = True; self.btn.set_sensitive(False); self.mensaje("Enviando...")
+        def tarea():
+            try: ok = enviar_discord(web, tipo, titulo, desc, info, contacto, rid)
+            except Exception: ok = False
+            def fin():
+                self.enviando = False; self.btn.set_sensitive(True)
+                if ok:
+                    try: os.makedirs(os.path.expanduser("~/.cache/umbra"), exist_ok=True); open(os.path.expanduser("~/.cache/umbra/ultimo-reporte"), "w").write(str(time.time()))
+                    except Exception: pass
+                    self.titulo.set_text(""); self.texto.get_buffer().set_text(""); self.mensaje("¡Gracias! Tu %s llegó al equipo de UMBRA (código %s)." % ("reporte" if tipo == "error" else "idea", rid))
+                else: self.mensaje("No pude enviarlo (¿hay internet?). Quedó guardado en %s; puedes intentar de nuevo." % archivo)
+                return False
+            GLib.idle_add(fin)
+        threading.Thread(target=tarea, daemon=True).start()
+
+    def guardar(self, tipo, titulo, desc, info, contacto, rid):
+        try:
+            os.makedirs(CARPETA_REPORTES, exist_ok=True)
+            ruta = os.path.join(CARPETA_REPORTES, "%s_%s_%s.txt" % (time.strftime("%Y-%m-%d_%H%M%S"), tipo, rid))
+            open(ruta, "w", encoding="utf-8").write("Tipo: %s\nTitulo: %s\nContacto: %s\n\n%s\n\n%s\n" % (tipo, titulo, contacto or "-", desc, info))
+            return ruta
+        except Exception: return "(no se pudo guardar)"
+
+# ---------------------------------------------------------------- bienvenida ----
+SELLO_BIENVENIDA = os.path.join(CONF, "bienvenida-ok")
+GRACIAS = ("Gracias por instalar UMBRA. Nació de una idea sencilla: que un sistema rápido, bonito y listo para jugar "
+           "no debería exigir un equipo de última generación. Lo hicimos pensando en PCs modestas y en quienes quieren "
+           "sacarle el máximo a lo que ya tienen.\n\n"
+           "Estás estrenando algo hecho con mucho cariño (y bastante café). Explora, cambia lo que quieras, rompe cosas con "
+           "confianza: casi todo se puede deshacer desde estos Ajustes. Y si algo no te gusta o se te ocurre una mejora, "
+           "cuéntanoslo: tu opinión construye UMBRA.\n\n"
+           "Ojalá lo disfrutes tanto como nosotros disfrutamos construirlo.")
+
+class PaginaBienvenida(Gtk.Box):
+    def __init__(self, ventana):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=16, margin=24)
+        self.v = ventana
+        cab = Gtk.Box(spacing=20); pb = pixbuf_logo(110)
+        if pb: cab.pack_start(Gtk.Image.new_from_pixbuf(pb), False, False, 0)
+        t = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, valign=Gtk.Align.CENTER)
+        t.pack_start(etiqueta("¡Bienvenido a UMBRA OS!", "gran"), False, False, 0)
+        t.pack_start(etiqueta("Rápido, bonito y listo para jugar.", "sub"), False, False, 0)
+        cab.pack_start(t, True, True, 0); self.pack_start(cab, False, False, 0)
+        g = etiqueta(GRACIAS, wrap=True); g.set_max_width_chars(80); self.pack_start(g, False, False, 0)
+        self.pack_start(etiqueta("PARA EMPEZAR", "sec"), False, False, 0)
+        acciones = [("Elegir un fondo de pantalla", lambda: ventana.ir("fondo")), ("Personalizar la apariencia", lambda: ventana.ir("aspecto")),
+                    ("Cambiar el menú y las barras", lambda: ventana.ir("barras")), ("Contarnos una idea o un error", lambda: ventana.ir("reportar"))]
+        if tiene("steam"): acciones.append(("Abrir Steam", lambda: lanzar(["steam"])))
+        if tiene("umbra-medir") and tiene("xfce4-terminal"): acciones.append(("Ver el estado del sistema", lambda: lanzar(["xfce4-terminal", "-x", "sh", "-c", "umbra-medir; echo; read -p 'Enter para cerrar' x"])))
+        grid = Gtk.Grid(column_spacing=10, row_spacing=10, column_homogeneous=True)
+        for i, (txt, cb) in enumerate(acciones):
+            b = Gtk.Button(label=txt); b.get_style_context().add_class("seg"); b.set_relief(Gtk.ReliefStyle.NONE); b.connect("clicked", lambda _b, c=cb: c())
+            grid.attach(b, i % 2, i // 2, 1, 1)
+        self.pack_start(grid, False, False, 0)
+        self.chk = Gtk.CheckButton(label="Mostrar esta bienvenida cada vez que inicie sesión"); self.chk.set_active(not os.path.exists(SELLO_BIENVENIDA))
+        self.chk.connect("toggled", self.on_chk); self.pack_start(self.chk, False, False, 6)
+
+    def on_chk(self, c):
+        try:
+            if c.get_active():
+                if os.path.exists(SELLO_BIENVENIDA): os.remove(SELLO_BIENVENIDA)
+            else: open(SELLO_BIENVENIDA, "w").close()
+        except Exception: pass
+
+# ---------------------------------------------------------------- creditos ----
+CREDITOS_DEFECTO = """@logo
+# UMBRA OS
+Una distribucion independiente, construida sobre Debian 13 «Trixie».
+Pensada para jugar y para PCs con pocos recursos, sin renunciar a verse bien.
+
+# Creado por
+- @img(/usr/share/umbra/logo-dock.png) ZIXLAP — idea, diseño, pruebas y direccion del proyecto
+- @img(/usr/share/umbra/creditos/claude.png) Claude (Anthropic) — revision de codigo y apoyo tecnico
+
+# Hecho con software libre
+- Debian — la base de todo
+- Linux — el kernel
+- Xfce (xfwm4, Thunar, xfce4-panel) — el escritorio
+- live-build — para construir la imagen ISO
+- Calamares — el instalador
+- LightDM — la pantalla de inicio de sesion
+- GTK y Python — las barras, el menu y este panel
+- Papirus — iconos base
+- Inter (Rasmus Andersson) y JetBrains Mono — tipografias
+- Mozilla Firefox ESR — el navegador
+- PipeWire, NetworkManager, picom, playerctl y muchos mas
+
+# Una cosa mas
+Si algo no funciona, fue culpa del gato. Si funciona, fue gracias a ti.
+Gracias por usar UMBRA OS.
+"""
+
+class PaginaCreditos(Gtk.Box):
+    def __init__(self, ventana):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin=24)
+        self.pack_start(etiqueta("Créditos", "titulo"), False, False, 0)
+        try: texto = open(CREDITOS, encoding="utf-8").read()
+        except Exception: texto = CREDITOS_DEFECTO
+        caja = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        for l in texto.splitlines():
+            s = l.rstrip()
+            if s == "@logo":
+                pb = pixbuf_logo(110)
+                if pb: im = Gtk.Image.new_from_pixbuf(pb); im.set_margin_top(10); caja.pack_start(im, False, False, 0)
+            elif s.startswith("# "):
+                t = etiqueta(s[2:].upper(), "sec"); t.set_margin_top(14); caja.pack_start(t, False, False, 0)
+            elif s.startswith("- "):
+                item = s[2:]; m = re.match(r"@img\(([^)]*)\)\s*(.*)$", item)
+                if m:                                            # con imagen: si el archivo no esta, se muestra solo el texto
+                    h = Gtk.Box(spacing=12)
+                    try:
+                        pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(os.path.expanduser(m.group(1)), 40, 40, True); h.pack_start(Gtk.Image.new_from_pixbuf(pb), False, False, 0)
+                    except Exception: pass
+                    h.pack_start(etiqueta(m.group(2), wrap=True), True, True, 0); caja.pack_start(h, False, False, 4)
+                else: caja.pack_start(etiqueta("•  " + item, wrap=True), False, False, 0)
+            elif s.strip():
+                caja.pack_start(etiqueta(s, "sub", wrap=True), False, False, 0)
+        self.pack_start(tarjeta(caja), False, False, 0)
+
+# ---------------------------------------------------------------- fecha y hora ----
+HORA_CONF = os.path.join(CONF, "hora.conf")
+DIAS_ES = ["lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"]
+MESES_ES = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"]
+
+def formato_hora_actual():
+    """'12' o '24' (por defecto 24). Lo leen tambien la pastilla de arriba y la pantalla de bloqueo."""
+    try:
+        for l in open(HORA_CONF):
+            m = re.match(r"^\s*FORMATO\s*=\s*(12|24)\s*$", l)
+            if m: return m.group(1)
+    except Exception: pass
+    return "24"
+
+def guardar_formato_hora(f):
+    try: open(HORA_CONF, "w").write("FORMATO=%s\n" % ("12" if f == "12" else "24"))
+    except Exception as e: print("umbra-ajustes: no pude guardar hora.conf:", e, file=sys.stderr)
+
+def texto_hora(t=None, f=None, seg=False):
+    t = t or time.localtime(); f = f or formato_hora_actual(); s = (":%02d" % t.tm_sec) if seg else ""
+    if f == "12": return "%d:%02d%s %s" % (t.tm_hour % 12 or 12, t.tm_min, s, "AM" if t.tm_hour < 12 else "PM")
+    return "%02d:%02d%s" % (t.tm_hour, t.tm_min, s)
+
+def texto_fecha(t=None):
+    t = t or time.localtime()
+    return "%s %d de %s de %d" % (DIAS_ES[t.tm_wday].capitalize(), t.tm_mday, MESES_ES[t.tm_mon - 1], t.tm_year)
+
+def convertir_formato_reloj(fmt, f):
+    """Cambia solo la parte de la hora de un formato strftime entre 24 h y 12 h; lo demas (fecha, saltos de linea) queda igual."""
+    if not fmt: return fmt
+    if f == "12":
+        fmt = fmt.replace("%R", "%-I:%M %p").replace("%T", "%-I:%M:%S %p")
+        fmt = re.sub(r"%[Hk]:%M:%S(?!\s*%p)", "%-I:%M:%S %p", fmt)
+        fmt = re.sub(r"%[Hk]:%M(?!:)(?!\s*%p)", "%-I:%M %p", fmt)
+    else:
+        fmt = re.sub(r"%-?[Il]:%M:%S\s*%[pP]", "%T", fmt); fmt = re.sub(r"%-?[Il]:%M\s*%[pP]", "%R", fmt)
+        fmt = re.sub(r"%-?[Il]:%M:%S", "%T", fmt); fmt = re.sub(r"%-?[Il]:%M", "%R", fmt)
+    return fmt
+
+def aplicar_formato_panel(f):
+    """Pone 12/24 h en el reloj de la barra (xfce4-panel). Devuelve True si encontro algun reloj."""
+    hubo = False
+    for l in run(["xfconf-query", "-c", "xfce4-panel", "-l"]).splitlines():
+        m = re.match(r"^/plugins/plugin-(\d+)$", l.strip())
+        if not m or xq("xfce4-panel", l.strip()) != "clock": continue
+        base = "/plugins/plugin-%s/" % m.group(1)
+        xq("xfce4-panel", base + "digital-time-format", "%-I:%M %p" if f == "12" else "%R", "string")
+        v = xq("xfce4-panel", base + "digital-format")
+        if v: xq("xfce4-panel", base + "digital-format", convertir_formato_reloj(v, f), "string")
+        hubo = True
+    return hubo
+
+def hora_estado():
+    d = {}
+    for l in run(["timedatectl", "show"], 5).splitlines():
+        if "=" in l: k, v = l.split("=", 1); d[k.strip()] = v.strip()
+    if not d.get("Timezone"): return None
+    return {"zona": d.get("Timezone", ""), "ntp": d.get("NTP") == "yes", "puede_ntp": d.get("CanNTP", "yes") == "yes"}
+
+def zonas_horarias():
+    return [l.strip() for l in run(["timedatectl", "list-timezones"], 8).splitlines() if l.strip()]
+
+def priv_timedatectl(args, timeout=120):
+    """Devuelve (ok, mensaje). Primero sudo sin contrasena (sesion live); si no, timedatectl normal (polkit pide la contrasena)."""
+    ultimo = ""
+    for cmd in (["sudo", "-n", "timedatectl"] + args, ["timedatectl"] + args):
+        try: r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=dict(os.environ, LC_ALL="C"))
+        except Exception as e: ultimo = str(e); continue
+        if r.returncode == 0: return True, ""
+        ultimo = (r.stderr or r.stdout or "").strip()
+        if cmd[0] == "sudo" and ultimo.startswith("sudo:"): continue      # sudo no disponible sin contrasena: probar la via normal
+        break
+    return False, ultimo
+
+def traducir_error_hora(m):
+    s = (m or "").lower()
+    if "automatic time synchronization is enabled" in s or ("ntp" in s and "enabled" in s): return "Desactiva primero la hora automática."
+    if "not supported" in s: return "Este equipo no tiene sincronización automática disponible."
+    if any(x in s for x in ("authentication", "access denied", "not authorized", "password", "dismissed", "sudo:")): return "Hacen falta permisos de administrador (o se canceló la contraseña)."
+    if "invalid" in s or "failed to parse" in s: return "Ese valor no es válido."
+    return "No se pudo aplicar: " + ((m or "error desconocido").splitlines() or ["error desconocido"])[-1][:140]
+
+def en_hilo(fn, cb):
+    def w():
+        try: r = fn()
+        except Exception as e: r = (False, str(e))
+        GLib.idle_add(cb, r)
+    threading.Thread(target=w, daemon=True).start()
+
+CSS_HORA = """
+calendar { background-color: #14214d; color: #EAF4FF; border: 1px solid #1d2f6b; border-radius: 10px; padding: 4px; }
+calendar:selected { background-color: #2F6BFF; color: #FFFFFF; border-radius: 6px; }
+calendar:indeterminate { color: #5f78b3; }
+calendar.header { color: #7DD3FC; }
+calendar.button { background-color: transparent; color: #EAF4FF; border: none; }
+spinbutton { background-color: #14214d; border: 1px solid #1d2f6b; border-radius: 10px; color: #EAF4FF; }
+spinbutton text { color: #EAF4FF; background: transparent; }
+spinbutton button { background-image: none; background-color: #1d2f6b; color: #EAF4FF; border: none; border-radius: 0; }
+spinbutton button:hover { background-color: #2F6BFF; }
+"""
+
+class PaginaHora(Gtk.Box):
+    def __init__(self, ventana):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=14, margin=24)
+        self.v = ventana; self.ignorar = False; self.est = hora_estado(); self.fmt = formato_hora_actual()
+        try:
+            p = Gtk.CssProvider(); tinta(p, CSS_HORA)
+            Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), p, Gtk.STYLE_PROVIDER_PRIORITY_USER + 1)
+        except Exception as e: print("umbra-ajustes: css hora", e, file=sys.stderr)
+        self.pack_start(etiqueta("Fecha y hora", "titulo"), False, False, 0)
+        self.l_hora = etiqueta("", "gran"); self.l_fecha = etiqueta("", "sub")
+        self.pack_start(tarjeta(self.l_hora, self.l_fecha), False, False, 0)
+        self.l_msg = etiqueta("", "sub", wrap=True)
+        puede = bool(self.est and self.est["puede_ntp"])
+        # --- automatica ---
+        self.sw = Gtk.Switch(); self.sw.set_active(bool(self.est and self.est["ntp"])); self.sw.set_sensitive(puede)
+        self.sw.connect("notify::active", self.on_auto)
+        sub = "Se ajustan solas por internet." if puede else ("No disponible en este equipo." if self.est else "No pude leer el estado de la hora de este equipo.")
+        self.pack_start(tarjeta(fila("Fecha y hora automáticas", sub, self.sw)), False, False, 0)
+        # --- manual ---
+        self.cal = Gtk.Calendar()
+        self.sp_h = Gtk.SpinButton.new_with_range(0, 23, 1); self.sp_m = Gtk.SpinButton.new_with_range(0, 59, 1); self.sp_s = Gtk.SpinButton.new_with_range(0, 59, 1)
+        for sp in (self.sp_h, self.sp_m, self.sp_s):
+            sp.set_numeric(True); sp.set_wrap(True); sp.set_width_chars(2); sp.connect("output", lambda s: (s.set_text("%02d" % s.get_value_as_int()), True)[1])
+        self.ampm = Gtk.ComboBoxText(); self.ampm.append("AM", "AM"); self.ampm.append("PM", "PM"); self.ampm.set_active(0); self.ampm.set_no_show_all(True)
+        hms = Gtk.Box(spacing=6)
+        for w in (self.sp_h, etiqueta(":"), self.sp_m, etiqueta(":"), self.sp_s, self.ampm): hms.pack_start(w, False, False, 0)
+        der = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        der.pack_start(etiqueta("Hora (horas : minutos : segundos)", "sub"), False, False, 0); der.pack_start(hms, False, False, 0)
+        b_ahora = Gtk.Button(label="Usar la hora actual"); b_ahora.get_style_context().add_class("seg"); b_ahora.set_relief(Gtk.ReliefStyle.NONE)
+        b_ahora.connect("clicked", lambda *_: self.cargar_campos())
+        self.b_hora = Gtk.Button(label="Aplicar fecha y hora"); self.b_hora.get_style_context().add_class("primario"); self.b_hora.set_relief(Gtk.ReliefStyle.NONE)
+        self.b_hora.connect("clicked", self.on_aplicar_hora)
+        der.pack_start(b_ahora, False, False, 0)
+        fil = Gtk.Box(spacing=18); fil.pack_start(self.cal, False, False, 0); fil.pack_start(der, False, False, 0)
+        pie = Gtk.Box(); pie.pack_end(self.b_hora, False, False, 0)
+        self.caja_manual = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        self.caja_manual.pack_start(etiqueta("AJUSTAR A MANO", "sec"), False, False, 0)
+        self.caja_manual.pack_start(etiqueta("Para cambiarlas a mano, desactiva primero la fecha y hora automáticas.", "sub", wrap=True), False, False, 0)
+        self.caja_manual.pack_start(fil, False, False, 0); self.caja_manual.pack_start(pie, False, False, 0)
+        self.pack_start(tarjeta(self.caja_manual), False, False, 0)
+        self.caja_manual.set_sensitive(bool(self.est) and not self.est["ntp"])
+        # --- zona horaria ---
+        self.zonas = zonas_horarias() if self.est else []
+        if self.zonas:
+            self.por_region = {}
+            for z in self.zonas:
+                r, _, c = z.partition("/"); self.por_region.setdefault(r, []).append(c)
+            self.cb_reg = Gtk.ComboBoxText(); self.cb_ciu = Gtk.ComboBoxText()
+            for r in sorted(self.por_region): self.cb_reg.append(r, r)
+            self.cb_reg.connect("changed", lambda *_: self.llenar_ciudades(self.cb_reg.get_active_id()))
+            r0, _, c0 = self.est["zona"].partition("/")
+            if r0 in self.por_region: self.cb_reg.set_active_id(r0); self.llenar_ciudades(r0, c0 or "_")
+            self.b_zona = Gtk.Button(label="Aplicar zona"); self.b_zona.get_style_context().add_class("primario"); self.b_zona.set_relief(Gtk.ReliefStyle.NONE)
+            self.b_zona.connect("clicked", self.on_aplicar_zona)
+            cz = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+            cz.pack_start(etiqueta("ZONA HORARIA", "sec"), False, False, 0)
+            cz.pack_start(fila("Región", None, self.cb_reg), False, False, 0); cz.pack_start(fila("Ciudad", "Ahora: " + self.est["zona"], self.cb_ciu), False, False, 0)
+            pz = Gtk.Box(); pz.pack_end(self.b_zona, False, False, 0); cz.pack_start(pz, False, False, 0)
+            self.pack_start(tarjeta(cz), False, False, 0)
+        # --- formato 12/24 ---
+        self.pack_start(tarjeta(fila("Formato de la hora", "Se aplica a la barra, la pastilla de arriba y la pantalla de bloqueo.",
+                                     segmentado([("24", "24 horas"), ("12", "12 horas (AM/PM)")], self.fmt, self.on_formato))), False, False, 0)
+        self.pack_start(self.l_msg, False, False, 0)
+        self.cargar_campos(); self.tic(); GLib.timeout_add_seconds(1, self.tic)
+
+    # ---- utilidades ----
+    def msg(self, txt): self.l_msg.set_text(txt or "")
+
+    def tic(self):
+        if self.get_mapped():
+            t = time.localtime(); self.l_hora.set_text(texto_hora(t, self.fmt, seg=True)); self.l_fecha.set_text(texto_fecha(t))
+        return True
+
+    def llenar_ciudades(self, region, elegir=None):
+        self.cb_ciu.remove_all()
+        for c in self.por_region.get(region, []): self.cb_ciu.append(c or "_", (c or region).replace("_", " "))
+        if not (elegir and self.cb_ciu.set_active_id(elegir)): self.cb_ciu.set_active(0)
+
+    def cargar_campos(self, t=None):
+        t = t or time.localtime()
+        self.cal.select_month(t.tm_mon - 1, t.tm_year); self.cal.select_day(t.tm_mday)
+        self.config_horas(); self.sp_m.set_value(t.tm_min); self.sp_s.set_value(t.tm_sec)
+        if self.fmt == "12": self.sp_h.set_value(t.tm_hour % 12 or 12); self.ampm.set_active(0 if t.tm_hour < 12 else 1)
+        else: self.sp_h.set_value(t.tm_hour)
+
+    def config_horas(self):
+        if self.fmt == "12": self.sp_h.set_range(1, 12); self.ampm.show()
+        else: self.sp_h.set_range(0, 23); self.ampm.hide()
+
+    def leer_campos(self):
+        y, m0, d = self.cal.get_date(); h = self.sp_h.get_value_as_int(); mi = self.sp_m.get_value_as_int(); s = self.sp_s.get_value_as_int()
+        if self.fmt == "12": h = (h % 12) + (12 if self.ampm.get_active_id() == "PM" else 0)
+        return "%04d-%02d-%02d %02d:%02d:%02d" % (y, m0 + 1, d, h, mi, s)
+
+    # ---- acciones ----
+    def on_auto(self, sw, _p):
+        if self.ignorar: return
+        quiere = sw.get_active(); sw.set_sensitive(False); self.msg("Aplicando…")
+        def listo(r):
+            ok, m = r; sw.set_sensitive(True)
+            if ok:
+                if self.est: self.est["ntp"] = quiere
+                self.caja_manual.set_sensitive(not quiere)
+                if not quiere: self.cargar_campos()
+                self.msg("Hora automática activada: se sincronizará en unos segundos." if quiere else "Hora automática desactivada: ya puedes ajustarla a mano.")
+            else:
+                self.ignorar = True; sw.set_active(not quiere); self.ignorar = False; self.msg(traducir_error_hora(m))
+        en_hilo(lambda: priv_timedatectl(["set-ntp", "true" if quiere else "false"]), listo)
+
+    def on_aplicar_hora(self, _b):
+        valor = self.leer_campos(); self.b_hora.set_sensitive(False); self.msg("Aplicando…")
+        def listo(r):
+            ok, m = r; self.b_hora.set_sensitive(True)
+            self.msg("Fecha y hora actualizadas." if ok else traducir_error_hora(m))
+        en_hilo(lambda: priv_timedatectl(["set-time", valor]), listo)
+
+    def on_aplicar_zona(self, _b):
+        reg = self.cb_reg.get_active_id(); ciu = self.cb_ciu.get_active_id()
+        if not reg: return
+        zona = reg if ciu in (None, "_") else reg + "/" + ciu
+        self.b_zona.set_sensitive(False); self.msg("Aplicando…")
+        def listo(r):
+            ok, m = r; self.b_zona.set_sensitive(True)
+            if ok:
+                try: time.tzset()
+                except Exception: pass
+                self.msg("Zona horaria: %s. Si la barra no se actualiza sola, cierra sesión y vuelve a entrar." % zona)
+            else: self.msg(traducir_error_hora(m))
+        en_hilo(lambda: priv_timedatectl(["set-timezone", zona]), listo)
+
+    def on_formato(self, f):
+        prev = self.fmt
+        if f == prev: return
+        h = self.sp_h.get_value_as_int(); pm = self.ampm.get_active_id() == "PM"
+        self.fmt = f; guardar_formato_hora(f)
+        if f == "12": self.config_horas(); self.sp_h.set_value(h % 12 or 12); self.ampm.set_active(1 if h >= 12 else 0)
+        else: self.config_horas(); self.sp_h.set_value((h % 12) + (12 if pm else 0))
+        self.tic(); self.msg("Formato de %s horas guardado." % f)
+        def listo(r): self.msg(("Listo: la barra usa %s horas (la pastilla y el bloqueo se actualizan solos)." % f) if r[0] else "Guardado. No encontré el reloj de la barra para cambiarlo.")
+        en_hilo(lambda: (aplicar_formato_panel(f), ""), listo)
+        if os.path.exists("/usr/local/sbin/umbra-login-hora") and tiene("pkexec"): lanzar(["pkexec", "/usr/local/sbin/umbra-login-hora", f])   # pantalla de inicio de sesion
+
+
+# ---------------------------------------------------------------- ventana ----
+def PaginaSalud(ventana):                 # se carga solo al abrirla: las demas paginas no dependen de ella
+    import pagina_salud
+    return pagina_salud.crear(globals())(ventana)
+
+PAGINAS = [("bienvenida", "Bienvenido a UMBRA", PaginaBienvenida), ("fondo", "Fondo de pantalla", PaginaFondo), ("pantalla", "Pantalla y brillo", PaginaPantalla), ("hora", "Fecha y hora", PaginaHora), ("raton", "Ratón y touchpad", PaginaRaton),
+           ("salud", "Salud y seguridad", PaginaSalud), ("aspecto", "Apariencia", PaginaApariencia), ("barras", "Barras y menú", PaginaBarras), ("atajos", "Atajos de teclado", PaginaAtajos), ("acerca", "Acerca de", PaginaAcerca), ("reportar", "Reportar y sugerir", PaginaReportar), ("creditos", "Créditos", PaginaCreditos)]
+
+class Ventana(Gtk.ApplicationWindow):
+    def __init__(self, app, inicio=None, primera=False):
+        super().__init__(application=app, title="Ajustes de UMBRA")
+        self.primera = primera
+        if primera:                                        # primer inicio de sesion: se muestra una sola vez
+            try: open(SELLO_BIENVENIDA, "w").close()
+            except Exception: pass
+        self.set_name("ajustes"); self.set_default_size(920, 640); self.set_position(Gtk.WindowPosition.CENTER)
+        try: self.set_icon_from_file(ICONO if os.path.exists(ICONO) else LOGO)
+        except Exception: pass
+        scr = self.get_screen(); vis = scr.get_rgba_visual()
+        self.comp = bool(vis and scr.is_composited())                  # sin compositor (p. ej. Modo juego) queda solida
+        if self.comp: self.set_visual(vis)          # NO app_paintable: asi GTK pinta el fondo CSS (con transparencia) en toda la ventana
+        self.css = Gtk.CssProvider(); self.aplicar_opacidad(opacidad_guardada() if self.comp else 100, guardar=False)
+        Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), self.css, Gtk.STYLE_PROVIDER_PRIORITY_USER)
+        raiz = Gtk.Box(); self.add(raiz)
+        self.lista = Gtk.ListBox(); self.lista.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        lat = Gtk.Box(orientation=Gtk.Orientation.VERTICAL); lat.set_name("lateral"); lat.set_size_request(220, -1)
+        cab = Gtk.Box(spacing=10, margin=16)
+        try: pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(ICONO, 36, 36, True)
+        except Exception: pb = pixbuf_logo(30)
+        if pb: cab.pack_start(Gtk.Image.new_from_pixbuf(pb), False, False, 0)
+        cab.pack_start(etiqueta("Ajustes", "tit"), False, False, 0); lat.pack_start(cab, False, False, 0)
+        lat.pack_start(self.lista, False, False, 0); raiz.pack_start(lat, False, False, 0)
+        self.pila = Gtk.Stack(); self.pila.set_name("contenido"); self.pila.set_transition_type(Gtk.StackTransitionType.CROSSFADE); self.pila.set_transition_duration(120)
+        raiz.pack_start(self.pila, True, True, 0)
+        self.claves = []; self.hechas = set()
+        for clave, nombre, cls in PAGINAS:
+            r = Gtk.ListBoxRow(); r.add(Gtk.Label(label=nombre, xalign=0, margin=8)); self.lista.add(r); self.claves.append(clave)
+        self.lista.connect("row-selected", self.on_fila)
+        self.show_all()
+        self.ir(inicio if inicio in self.claves else ("bienvenida" if primera else "fondo"))
+
+    def aplicar_opacidad(self, pct, guardar=True):
+        pct = max(55, min(100, int(pct)))
+        try: tinta(self.css, CSS.replace("@OP@", "%.2f" % (pct / 100.0)))
+        except Exception as e: print("umbra-ajustes: css", e, file=sys.stderr)
+        if guardar: escribir("ajustes-opacidad", pct)
+
+    def on_fila(self, lb, row):
+        if row is None: return
+        self.ir(self.claves[row.get_index()], seleccionar=False)
+
+    def ir(self, clave, seleccionar=True):
+        if clave not in self.hechas:
+            cls = next(c for k, n, c in PAGINAS if k == clave)
+            try: w = cls(self)
+            except Exception:
+                w = pagina("Ups"); w.pack_start(etiqueta("Esta página no pudo cargarse. Detalle en ~/.cache/umbra/ajustes.log", "sub"), False, False, 0)
+                try:
+                    os.makedirs(os.path.expanduser("~/.cache/umbra"), exist_ok=True); open(os.path.expanduser("~/.cache/umbra/ajustes.log"), "a").write(time.strftime("%H:%M:%S ") + clave + "\n" + traceback.format_exc() + "\n")
+                except Exception: pass
+            cont = w if isinstance(w, Gtk.ScrolledWindow) else desplazable(w)
+            cont.show_all(); self.pila.add_named(cont, clave); self.hechas.add(clave)
+        self.pila.set_visible_child_name(clave)
+        if seleccionar: self.lista.select_row(self.lista.get_row_at_index(self.claves.index(clave)))
+
+class App(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="org.umbra.Ajustes", flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        self.win = None
+    def do_command_line(self, cl):
+        args = cl.get_arguments()[1:]; primera = "--primera" in args; args = [a for a in args if not a.startswith("--")]
+        inicio = args[0] if args else ("bienvenida" if primera else None)
+        if self.win is None: self.win = Ventana(self, inicio, primera)
+        elif inicio: self.win.ir(inicio)
+        self.win.present(); return 0
+
+if __name__ == "__main__":
+    sys.exit(App().run(sys.argv))

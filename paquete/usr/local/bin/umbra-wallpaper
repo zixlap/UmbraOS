@@ -1,0 +1,16 @@
+#!/bin/sh
+# Pone el fondo de UMBRA SOLO en las pantallas que todavia no tienen uno. Nunca toca el fondo que eligio el usuario.
+IMG=/usr/share/backgrounds/umbra/fondo.png
+sirve() {   # el valor es un fondo de verdad: existe y no es el de fabrica de Debian/XFCE
+  case "$1" in ""|/usr/share/images/desktop-base/*|/usr/share/backgrounds/xfce/*|/usr/share/desktop-base/*) return 1 ;; esac
+  [ -f "$1" ]
+}
+ruta() { echo "/backdrop/screen0/monitor$1/workspace0/$2"; }
+valor() { xfconf-query -c xfce4-desktop -p "$(ruta "$1" last-image)" 2>/dev/null; }
+SALIDAS=$(xrandr | awk '/ connected/{print $1}')
+for m in $SALIDAS; do v=$(valor "$m"); if sirve "$v"; then IMG=$v; break; fi; done      # una pantalla nueva copia el fondo de la otra
+for m in $SALIDAS; do
+  sirve "$(valor "$m")" && continue
+  xfconf-query -c xfce4-desktop -p "$(ruta "$m" last-image)" -n -t string -s "$IMG"
+  xfconf-query -c xfce4-desktop -p "$(ruta "$m" image-style)" -n -t int -s 5
+done
